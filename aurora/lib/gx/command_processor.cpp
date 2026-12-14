@@ -307,21 +307,7 @@ static inline f32 read_f32(const u8* ptr, bool bigEndian) {
 
 // Marks draw state dirty *and* invalidates the resolved-pipeline memo.
 static inline void mark_pipeline_state_dirty() noexcept {
-  g_gxState.stateDirty = false;
-
-  if (is_shadow_caster(prim, vtxCount)) {
-    PlanarShadowGuard shadowGuard;
-    const CachedPipelineState& shadowPipeline = resolve_pipeline_state(prim, fmt);
-    if (!shadowPipeline.unsupported) {
-      t_inShadowPass = true;
-      handle_draw_unmerged(shadowPipeline, prim, fmt, vtxCount, vertRange, 0, 0, 0, false);
-      t_inShadowPass = false;
-    }
-  }
-}
-
-std::string read_string(const u8* data, u32& pos, u32 size, bool bigEndian) {
-  
+  g_gxState.stateDirty = true;
   g_gxState.pipelineStateGeneration = next_gx_state_epoch();
 }
 
