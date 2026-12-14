@@ -26,10 +26,14 @@ jobs:
           sudo ln -sf "$ANDROID_HOME/cmake/3.22.1/bin/cmake" /usr/local/bin/cmake
           sudo ln -sf "$ANDROID_HOME/cmake/3.22.1/bin/ninja" /usr/local/bin/ninja
 
-      - name: Fetch Pinned Dependencies & Dawn Android
+            - name: Fetch Pinned Dependencies & Dawn Android
         run: |
           mkdir -p third_party/_downloads third_party/deps/dawn_prebuilt_android
-          curl -fL "https://github.com" -o third_party/_downloads/dawn.tar.gz
+          pwsh -NoProfile -Command '
+            $s = Get-Content tools/setup-android.ps1 -Raw
+            $m = [regex]::Match($s, "https://[^\x27\x22]+dawn-android-aarch64\.tar\.gz")
+            Invoke-WebRequest -Uri $m.Value -OutFile third_party/_downloads/dawn.tar.gz
+          '
           tar -xf third_party/_downloads/dawn.tar.gz -C third_party/deps/dawn_prebuilt_android
           pwsh -NoProfile -Command '
             $f = Get-Content tools/build/Prepare-Dependencies.ps1 -Raw
@@ -38,6 +42,7 @@ jobs:
             Set-Content /tmp/prep.ps1 $f
           '
           pwsh -NoProfile -File /tmp/prep.ps1 -Destination "$(pwd)/third_party/deps"
+
 
       - name: Configure & Build Native Runtime (Poco M3 + XZ2)
         run: |
