@@ -3813,8 +3813,18 @@ static void handle_draw_unmerged(const CachedPipelineState& pipelineState, GXPri
       .dstAlpha = pipelineState.dstAlpha,
       .vtxStride = nativeStride,
   });
-  g_gxState.stateDirty = false;
-}
+ g_gxState.stateDirty = false;
+
+  if (is_shadow_caster(prim, vtxCount)) {
+    PlanarShadowGuard shadowGuard;
+    const CachedPipelineState& shadowPipeline = resolve_pipeline_state(prim, fmt);
+    if (!shadowPipeline.unsupported) {
+      t_inShadowPass = true;
+      handle_draw_unmerged(shadowPipeline, prim, fmt, vtxCount, vertRange, 0, 0, 0, false);
+      t_inShadowPass = false;
+    }
+  }
+
 
 std::string read_string(const u8* data, u32& pos, u32 size, bool bigEndian) {
   CHECK(pos + 2 <= size, "Aurora string length read overrun");
@@ -4153,4 +4163,10 @@ extern "C" void aurora_set_reduce_effects(bool on) {
 }
 extern "C" bool aurora_get_reduce_effects() {
   return aurora::gx::fifo::g_reduceEffects.load(std::memory_order_relaxed);
+}extern "C" void aurora_set_dynamic_shadows(bool on) {
+  aurora::gx::fifo::g_dynamicShadows.store(on, std::memory_order_relaxed);
 }
+extern "C" bool aurora_get_dynamic_shadows() {
+  return aurora::gx::fifo::g_dynamicShadows.load(std::memory_order_relaxed);
+}
+
