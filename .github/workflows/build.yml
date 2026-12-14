@@ -26,46 +26,20 @@ jobs:
           sudo ln -sf "$ANDROID_HOME/cmake/3.22.1/bin/cmake" /usr/local/bin/cmake
           sudo ln -sf "$ANDROID_HOME/cmake/3.22.1/bin/ninja" /usr/local/bin/ninja
 
-            - name: Download & Extract Pinned Dependencies
+      - name: Fetch Pinned Dependencies & Dawn Android
         run: |
-          mkdir -p third_party/_downloads third_party/deps
-          fetch_extract() {
-            local name="$1" url="$2" file="$3"
-            local dest="third_party/deps/$name"
-            [ -d "$dest" ] && return 0
-            echo "Fetching $name..."
-            curl -fL "$url" -o "third_party/_downloads/$file"
-            mkdir -p "$dest.extract"
-            if [[ "$file" == *.zip ]]; then
-              unzip -q "third_party/_downloads/$file" -d "$dest.extract"
-            else
-              tar -xf "third_party/_downloads/$file" -C "$dest.extract"
-            fi
-            shopt -s dotglob
-            local items=("$dest.extract"/*)
-            if [ ${#items[@]} -eq 1 ] && [ -d "${items[0]}" ]; then
-              mv "${items[0]}" "$dest"
-            else
-              mv "$dest.extract" "$dest"
-            fi
-            rm -rf "$dest.extract"
-          }
+          mkdir -p third_party/_downloads third_party/deps/dawn_prebuilt_android
+          curl -fL "https://github.com" -o third_party/_downloads/dawn.tar.gz
+          tar -xf third_party/_downloads/dawn.tar.gz -C third_party/deps/dawn_prebuilt_android
+          pwsh -NoProfile -Command '
+            $f = Get-Content tools/build/Prepare-Dependencies.ps1 -Raw
+            $f = $f -replace "Join-Path \$env:SystemRoot '\''System32\\tar\.exe'\''", "'\''/usr/bin/tar'\''"
+            $f = $f -replace "(?s)\$cppWinRt = .*?Write-Host \"Pinned", "Write-Host \"Pinned"
+            Set-Content /tmp/prep.ps1 $f
+          '
+          pwsh -NoProfile -File /tmp/prep.ps1 -Destination "$(pwd)/third_party/deps"
 
-          fetch_extract "SDL" "https://github.com" "SDL3-3.4.4.tar.gz"
-          fetch_extract "abseil-cpp" "https://github.com" "abseil-cpp-20240722.0.tar.gz"
-          fetch_extract "fmt" "https://github.com" "fmt-11.1.4.tar.gz"
-          fetch_extract "freetype" "https://gnu.org" "freetype-2.14.3.tar.gz"
-          fetch_extract "imgui" "https://github.com" "imgui-1.91.9b-docking.tar.gz"
-          fetch_extract "libusb" "https://github.com" "libusb-1.0.30.tar.bz2"
-          fetch_extract "png" "https://github.com" "libpng-1.6.58.tar.gz"
-          fetch_extract "sqlite3" "https://sqlite.org" "sqlite-amalgamation-3510300.zip"
-          fetch_extract "tracy" "https://github.com" "tracy.tar.gz"
-          fetch_extract "xxhash" "https://github.com" "xxHash-0.8.4.tar.gz"
-          fetch_extract "zlib" "https://github.com" "zlib-1.3.2.tar.gz"
-          fetch_extract "zstd" "https://github.com" "zstd-1.5.7.tar.gz"
-          fetch_extract "dawn_prebuilt_android" "https://github.com" "dawn-android-aarch64.tar.gz"
-
-      - name: Configure & Build Native Runtime (Poco M3 ARMv8.0 + XZ2)
+      - name: Configure & Build Native Runtime (Poco M3 + XZ2)
         run: |
           NDK_PATH="$ANDROID_HOME/ndk/28.2.13676358"
           DEPS_DIR="$(pwd)/third_party/deps"
