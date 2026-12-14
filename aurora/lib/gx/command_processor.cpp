@@ -606,6 +606,160 @@ static void apply_xf_projection() {
 
   g_gxState.stateDirty = true;
 }
+// ---- PS3-Style Lightweight Planar Dynamic Shadows (Poco M3 / XZ2 friendly) ----
+static std::atomic<bool> g_dynamicShadows{[] {
+  const char* v = std::getenv("BASARA_DYNAMIC_SHADOWS");
+  return !(v != nullptr && *v == '0');
+}()};
+static thread_local bool t_inShadowPass = false;
+
+static bool is_shadow_caster(GXPrimitive prim, u16 vtxCount) noexcept {
+  if (t_inShadowPass || !g_dynamicShadows.load(std::memory_order_relaxed)) {
+    return false;
+  }
+  if (prim != GX_TRIANGLES && prim != GX_TRIANGLESTRIP && prim != GX_QUADS) {
+    return false;
+  }
+  // Hanya model karakter/musuh 3D berskinning dengan detail cukup (hindari arena & partikel kecil)
+  if (g_gxState.projType != GX_PERSPECTIVE || !g_gxState.depthUpdate ||
+      g_gxState.blendMode != GX_BM_NONE || g_gxState.vtxDesc[GX_VA_PNMTXIDX] == GX_NONE) {
+    return false;
+  }
+  return vtxCount >= 90 && vtxCount <= 12000;
+}
+
+static bool skip_wii_blob_shadow(u16 vtxCount) noexcept {
+  if (t_inShadowPass || !g_dynamicShadows.load(std::memory_order_relaxed)) {
+    return false;
+  }
+  if (g_gxState.projType != GX_PERSPECTIVE || g_gxState.depthUpdate ||
+      g_gxState.blendMode != GX_BM_BLEND || vtxCount > 16) {
+    return false;
+  }
+  if (g_gxState.numTevStages != 1) {
+    return false;
+  }
+  const GXTexMapID id = g_gxState.tevStages[0].texMapId;
+  if (id >= GX_MAX_TEXMAP) {
+    return false;
+  }
+  const auto& tex = get_texture(id);
+  if (!tex) {
+    return false;
+  }
+  const u32 fmt = tex.texObj.format();
+  const bool isIntensity = (fmt == GX_TF_I4 || fmt == GX_TF_I8 || fmt == GX_TF_IA4 || fmt == GX_TF_IA8);
+  return isIntensity && tex.texObj.width() <= 64 && tex.texObj.height() <= 64;
+}
+
+struct PlanarShadowGuard {
+  std::array<PnMtx, MaxPnMtx> savedPnMtx;
+  GXBlendMode savedBlendMode;
+  GXBlendFactor savedSrc;
+  GXBlendFactor savedDst;
+  bool savedDepthUpdate;
+  GXCompare savedDepthFunc;
+  GXCullMode savedCullMode;
+  u8 savedNumTevStages;
+  u8 savedNumIndStages;
+  TevStage savedStage0;
+  Vec4<float> savedKColor0;
+  AlphaCompare savedAlphaCompare;
+  bool savedStateDirty;
+  u32 savedGen;
+
+  PlanarShadowGuard() noexcept
+      : savedPnMtx(g_gxState.pnMtx),
+        savedBlendMode(g_gxState.blendMode),
+        savedSrc(g_gxState.blendFacSrc),
+        savedDst(g_gxState.blendFacDst),
+        savedDepthUpdate(g_gxState.depthUpdate),
+        savedDepthFunc(g_gxState.depthFunc),
+        savedCullMode(g_gxState.cullMode),
+        savedNumTevStages(g_gxState.numTevStages),
+        savedNumIndStages(g_gxState.numIndStages),
+        savedStage0(g_gxState.tevStages[0]),
+        savedKColor0(g_gxState.kcolors[0]),
+        savedAlphaCompare(g_gxState.alphaCompare),
+        savedStateDirty(g_gxState.stateDirty),
+        savedGen(g_gxState.pipelineStateGeneration) {
+    // Estimasi ketinggian tanah di bawah kaki karakter dari posisi terendah matriks tulang (view-space Y)
+    float groundY = 1e9f;
+    for (u32 i = 0; i < MaxPnMtx; ++i) {
+      const float ty = g_gxState.pnMtx[i].pos.m1.m[3];
+      if (ty != 0.0f && ty < groundY) {
+        groundY = ty;
+      }
+    }
+    if (groundY > 1e8f) {
+      groundY = g_gxState.pnMtx[0].pos.m1.m[3];
+    }
+
+    // Proyeksikan seluruh matriks tulang karakter ke bidang datar Y = groundY mengikuti arah cahaya matahari
+    constexpr float lx = 0.38f;
+    constexpr float lz = 0.28f;
+    for (u32 i = 0; i < MaxPnMtx; ++i) {
+      auto& m = g_gxState.pnMtx[i].pos;
+      // Simpan baris Y asli sebelum dipipihkan
+      const float r10 = m.m1.m[0], r11 = m.m1.m[1], r12 = m.m1.m[2], r13 = m.m1.m[3];
+      // X' = X - lx * (Y - groundY)
+      m.m0.m[0] -= lx * r10;
+      m.m0.m[1] -= lx * r11;
+      m.m0.m[2] -= lx * r12;
+      m.m0.m[3] -= lx * (r13 - groundY);
+      // Z' = Z - lz * (Y - groundY) + sedikit offset kedalaman agar bebas z-fighting
+      m.m2.m[0] -= lz * r10;
+      m.m2.m[1] -= lz * r11;
+      m.m2.m[2] -= lz * r12;
+      m.m2.m[3] -= lz * (r13 - groundY) - 0.02f;
+      // Pipihkan Y ke ketinggian lantai
+      m.m1.m[0] = 0.0f;
+      m.m1.m[1] = 0.0f;
+      m.m1.m[2] = 0.0f;
+      m.m1.m[3] = groundY + 0.01f;
+    }
+
+    // Ubah shader output menjadi bayangan hitam transparan tunggal (hemat GPU Adreno 610)
+    g_gxState.blendMode = GX_BM_BLEND;
+    g_gxState.blendFacSrc = GX_BL_SRCALPHA;
+    g_gxState.blendFacDst = GX_BL_INVSRCALPHA;
+    g_gxState.depthUpdate = false;
+    g_gxState.depthFunc = GX_LEQUAL;
+    g_gxState.cullMode = GX_CULL_NONE;
+    g_gxState.numTevStages = 1;
+    g_gxState.numIndStages = 0;
+    g_gxState.alphaCompare = AlphaCompare{};
+    g_gxState.kcolors[0] = Vec4<float>{0.02f, 0.02f, 0.04f, 0.42f};
+
+    TevStage s0{};
+    s0.colorPass = {GX_CC_ZERO, GX_CC_ZERO, GX_CC_ZERO, GX_CC_KONST};
+    s0.alphaPass = {GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_KONST};
+    s0.kcSel = GX_TEV_KCSEL_K0;
+    s0.kaSel = GX_TEV_KASEL_K0_A;
+    s0.texMapId = GX_TEXMAP_NULL;
+    s0.texCoordId = GX_TEXCOORD_NULL;
+    s0.channelId = GX_COLOR_NULL;
+    g_gxState.tevStages[0] = s0;
+    mark_pipeline_state_dirty();
+  }
+
+  ~PlanarShadowGuard() noexcept {
+    g_gxState.pnMtx = savedPnMtx;
+    g_gxState.blendMode = savedBlendMode;
+    g_gxState.blendFacSrc = savedSrc;
+    g_gxState.blendFacDst = savedDst;
+    g_gxState.depthUpdate = savedDepthUpdate;
+    g_gxState.depthFunc = savedDepthFunc;
+    g_gxState.cullMode = savedCullMode;
+    g_gxState.numTevStages = savedNumTevStages;
+    g_gxState.numIndStages = savedNumIndStages;
+    g_gxState.tevStages[0] = savedStage0;
+    g_gxState.kcolors[0] = savedKColor0;
+    g_gxState.alphaCompare = savedAlphaCompare;
+    g_gxState.stateDirty = true;
+    g_gxState.pipelineStateGeneration = next_gx_state_epoch();
+  }
+};
 
 // Forward declarations for register handlers
 static void handle_bp(u32 value, bool bigEndian);
