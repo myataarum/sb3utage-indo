@@ -26,7 +26,7 @@ jobs:
           sudo ln -sf "$ANDROID_HOME/cmake/3.22.1/bin/cmake" /usr/local/bin/cmake
           sudo ln -sf "$ANDROID_HOME/cmake/3.22.1/bin/ninja" /usr/local/bin/ninja
 
-            - name: Fetch Pinned Dependencies & Dawn Android
+      - name: Fetch Pinned Dependencies & Dawn Android
         run: |
           mkdir -p third_party/_downloads third_party/deps/dawn_prebuilt_android
           pwsh -NoProfile -Command '
