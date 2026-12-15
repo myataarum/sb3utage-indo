@@ -1,12 +1,237 @@
-tic inline u64 read_u64(const u8* ptr, bool bigEndian) {
-  u64 loaded;
-  // Unaligned-safe load
-  memcpy(&loaded, ptr, sizeof(u64));
+#include <absl/container/flat_hash_set.h>
+#include <array>
+#include "command_processor.hpp"
+#include "gx_thread.hpp"
 
+#include "../gfx/common.hpp"
+#include "../dolphin/gx/__gx.h"
+#include "../gfx/texture_replacement.hpp"
+#include "dolphin/gx/GXAurora.h"
+#include "gx.hpp"
+#include "gx_fmt.hpp"
+#include "frame_interpolation.hpp"
+#include "pipeline.hpp"
+#include "shader_info.hpp"
+#include "vertex_loader.hpp"
+#include "../internal.hpp"
+
+#include <absl/container/flat_hash_map.h>
+#include <tracy/Tracy.hpp>
+
+#include <algorithm>
+#include <atomic>
+#include <bit>
+#include <cstdlib>
+#include <chrono>
+#include <string_view>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <optional>
+#include <new>
+#include <type_traits>
+#include <vector>
+
+namespace aurora::gx::fifo {
+static Module Log("aurora::gx::fifo");
+static void dump_fifo_desync(const char* reason, const u8* data, u32 pos, u32 size);
+
+using IndexBuffer = std::vector<u16>;
+
+static u32 prepare_idx_template(IndexBuffer& buf, GXPrimitive prim, u16 vtxCount, bool nativeList) {
+  size_t writePos = 0;
+  if (nativeList) {
+    const u32 count = prim == GX_LINESTRIP ? (static_cast<u32>(vtxCount) - 1u) * 2u
+                      : prim == GX_LINES   ? static_cast<u32>(vtxCount) & ~1u
+                                           : vtxCount;
+    buf.resize(count);
+    for (u32 i = 0; i < count; ++i) {
+      buf[writePos++] = static_cast<u16>(prim == GX_LINESTRIP ? (i + 1u) / 2u : i);
+    }
+  } else if (prim == GX_QUADS) {
+    const u32 completeVertices = static_cast<u32>(vtxCount) & ~3u;
+    buf.resize((completeVertices / 4u) * 6u + (vtxCount % 4u == 3u ? 3u : 0u));
+
+    for (u32 v = 0; v < completeVertices; v += 4) {
+      const u16 idx0 = v;
+      const u16 idx1 = static_cast<u16>(v + 1);
+      const u16 idx2 = static_cast<u16>(v + 2);
+      const u16 idx3 = static_cast<u16>(v + 3);
+      buf[writePos++] = idx0;
+      buf[writePos++] = idx1;
+      buf[writePos++] = idx2;
+      buf[writePos++] = idx2;
+      buf[writePos++] = idx3;
+      buf[writePos++] = idx0;
+    }
+    if (vtxCount % 4u == 3u) {
+      buf[writePos++] = static_cast<u16>(completeVertices);
+      buf[writePos++] = static_cast<u16>(completeVertices + 1u);
+      buf[writePos++] = static_cast<u16>(completeVertices + 2u);
+    }
+  } else if (prim == GX_TRIANGLES) {
+    const u32 completeVertices = (static_cast<u32>(vtxCount) / 3u) * 3u;
+    buf.resize(completeVertices);
+    for (u32 v = 0; v < completeVertices; ++v) {
+      buf[writePos++] = v;
+    }
+  } else if (prim == GX_TRIANGLEFAN) {
+    const u32 indexCount = vtxCount < 3 ? 0u : (static_cast<u32>(vtxCount) - 2u) * 3u;
+    buf.resize(indexCount);
+    for (u32 v = 0; indexCount != 0 && v < vtxCount; ++v) {
+      if (v < 3) {
+        buf[writePos++] = v;
+        continue;
+      }
+      buf[writePos++] = 0;
+      buf[writePos++] = static_cast<u16>(v - 1);
+      buf[writePos++] = v;
+    }
+  } else if (prim == GX_TRIANGLESTRIP) {
+    const u32 indexCount = vtxCount < 3 ? 0u : (static_cast<u32>(vtxCount) - 2u) * 3u;
+    buf.resize(indexCount);
+    for (u32 v = 0; indexCount != 0 && v < vtxCount; ++v) {
+      if (v < 3) {
+        buf[writePos++] = v;
+        continue;
+      }
+      if ((v & 1) == 0) {
+        buf[writePos++] = static_cast<u16>(v - 2);
+        buf[writePos++] = static_cast<u16>(v - 1);
+      } else {
+        buf[writePos++] = static_cast<u16>(v - 1);
+        buf[writePos++] = static_cast<u16>(v - 2);
+      }
+      buf[writePos++] = v;
+    }
+  } else if (prim == GX_LINES || prim == GX_LINESTRIP || prim == GX_POINTS) {
+    buf = {0, 1, 3, 3, 2, 0};
+    writePos = 6;
+  } else
+    UNLIKELY FATAL("unsupported primitive type {}", static_cast<u32>(prim));
+  CHECK(writePos == buf.size(), "index template size mismatch ({} != {})", writePos, buf.size());
+  return static_cast<u32>(writePos);
+}
+
+static bool has_complete_primitive(GXPrimitive prim, u16 count) {
+  if (prim == GX_POINTS) return count >= 1;
+  if (prim == GX_LINES || prim == GX_LINESTRIP) return count >= 2;
+  return count >= 3;
+}
+
+static constexpr u8 CP_CMD_NOP = GX_NOP;
+static constexpr u8 CP_CMD_LOAD_CP_REG = GX_LOAD_CP_REG;
+static constexpr u8 CP_CMD_LOAD_XF_REG = GX_LOAD_XF_REG;
+static constexpr u8 CP_CMD_LOAD_INDX_A = GX_LOAD_INDX_A;
+static constexpr u8 CP_CMD_LOAD_INDX_B = GX_LOAD_INDX_B;
+static constexpr u8 CP_CMD_LOAD_INDX_C = GX_LOAD_INDX_C;
+static constexpr u8 CP_CMD_LOAD_INDX_D = GX_LOAD_INDX_D;
+static constexpr u8 CP_CMD_CALL_DL = GX_CMD_CALL_DL;
+static constexpr u8 CP_CMD_INVAL_VTX = GX_CMD_INVL_VC;
+static constexpr u8 CP_CMD_LOAD_BP_REG = GX_LOAD_BP_REG & GX_OPCODE_MASK;
+
+static constexpr u8 CP_OPCODE_MASK = GX_OPCODE_MASK;
+static constexpr u8 CP_VAT_MASK = GX_VAT_MASK;
+static constexpr u8 CP_PRIMITIVE_START = 0x80;
+static constexpr u8 CP_PRIMITIVE_END = 0xBF;
+
+#if _MSC_VER
+template<typename T>
+__forceinline
+inline T unaligned_load(const T* ptr) {
+  return *static_cast<const __unaligned T*>(ptr);
+}
+#else
+template<typename T>
+inline T unaligned_load(const T* ptr) {
+  T copy;
+  memcpy(&copy, ptr, sizeof(T));
+  return copy;
+}
+#endif
+
+static inline u16 read_u16(const u8* ptr, bool bigEndian) {
+  const u16 val = unaligned_load(reinterpret_cast<const u16*>(ptr));
+  if (bigEndian) {
+    return bswap(val);
+  }
+  return val;
+}
+
+static inline u32 read_u32(const u8* ptr, bool bigEndian) {
+  const u32 val = unaligned_load(reinterpret_cast<const u32*>(ptr));
+  if (bigEndian) {
+    return bswap(val);
+  }
+  return val;
+}
+
+static bool is_draw_cmd(u8 cmd) {
+  return cmd >= CP_PRIMITIVE_START && cmd <= CP_PRIMITIVE_END;
+}
+
+static GXPrimitive primitive_from_draw_cmd(u8 cmd) {
+  switch (cmd & CP_OPCODE_MASK) {
+  case GX_DRAW_QUADS:
+  case 0x88:
+    return GX_QUADS;
+  case GX_DRAW_TRIANGLES:
+    return GX_TRIANGLES;
+  case GX_DRAW_TRIANGLE_STRIP:
+    return GX_TRIANGLESTRIP;
+  case GX_DRAW_TRIANGLE_FAN:
+    return GX_TRIANGLEFAN;
+  case GX_DRAW_LINES:
+    return GX_LINES;
+  case GX_DRAW_LINE_STRIP:
+    return GX_LINESTRIP;
+  case GX_DRAW_POINTS:
+    return GX_POINTS;
+  default:
+    UNLIKELY FATAL("unsupported primitive command 0x{:02X}", cmd);
+  }
+}
+
+static u32 bp_get(u32 reg, u32 size, u32 shift);
+static inline f32 read_f32(const u8* ptr, bool bigEndian);
+
+static GXPixelFmt decode_pixel_fmt(u32 peCtrl, u32 cmode1) {
+  switch (bp_get(peCtrl, 3, 0)) {
+  case 0:
+    return GX_PF_RGB8_Z24;
+  case 1:
+    return GX_PF_RGBA6_Z24;
+  case 2:
+    return GX_PF_RGB565_Z16;
+  case 3:
+    return GX_PF_Z24;
+  case 4:
+    switch (bp_get(cmode1, 2, 9)) {
+    case 0:
+      return GX_PF_Y8;
+    case 1:
+      return GX_PF_U8;
+    case 2:
+      return GX_PF_V8;
+    default:
+      Log.warn("command_processor: unsupported cmode1 pixel subtype {}", bp_get(cmode1, 2, 9));
+      return GX_PF_Y8;
+    }
+  case 5:
+    return GX_PF_YUV420;
+  default:
+    Log.warn("command_processor: unsupported PE pixel format {}", bp_get(peCtrl, 3, 0));
+    return GX_PF_RGB8_Z24;
+  }
+}
+
+static inline u64 read_u64(const u8* ptr, bool bigEndian) {
+  u64 loaded;
+  memcpy(&loaded, ptr, sizeof(u64));
   if (bigEndian) {
     return bswap(loaded);
   }
-
   return loaded;
 }
 
