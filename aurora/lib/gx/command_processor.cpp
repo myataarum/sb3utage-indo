@@ -613,19 +613,81 @@ static std::atomic<bool> g_dynamicShadows{[] {
 }()};
 static thread_local bool t_inShadowPass = false;
 
+// ---- Build diagnostik (1.0.8.1-shadowdbg) ----
+// BASARA_SHADOW_DEBUG=0 mematikan mode ini. Aktif: bayangan digambar MERAH tanpa depth test
+// (supaya kelihatan di mana hasil pemipihan jatuh) dan ringkasan penolakan ditulis ke log
+// dengan awalan [shadowdbg].
+static const bool g_shadowDebug = [] {
+  const char* v = std::getenv("BASARA_SHADOW_DEBUG");
+  return !(v != nullptr && *v == '0');
+}();
+
+struct ShadowStats {
+  std::atomic<u32> total{0};
+  std::atomic<u32> rejPrim{0};
+  std::atomic<u32> rejProj{0};
+  std::atomic<u32> rejDepth{0};
+  std::atomic<u32> rejBlend{0};
+  std::atomic<u32> rejNoPnMtx{0};
+  std::atomic<u32> rejSmall{0};
+  std::atomic<u32> rejBig{0};
+  std::atomic<u32> passed{0};
+};
+static ShadowStats g_shadowStats;
+
+static void shadow_stats_tick() noexcept {
+  const u32 n = g_shadowStats.total.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (n % 4000 == 0) {
+    std::fprintf(stderr,
+                 "[shadowdbg] draws=%u prim=%u persp=%u depth=%u blend=%u nopnmtx=%u small=%u big=%u PASSED=%u\n",
+                 n, g_shadowStats.rejPrim.load(std::memory_order_relaxed),
+                 g_shadowStats.rejProj.load(std::memory_order_relaxed),
+                 g_shadowStats.rejDepth.load(std::memory_order_relaxed),
+                 g_shadowStats.rejBlend.load(std::memory_order_relaxed),
+                 g_shadowStats.rejNoPnMtx.load(std::memory_order_relaxed),
+                 g_shadowStats.rejSmall.load(std::memory_order_relaxed),
+                 g_shadowStats.rejBig.load(std::memory_order_relaxed),
+                 g_shadowStats.passed.load(std::memory_order_relaxed));
+  }
+}
+
 static bool is_shadow_caster(GXPrimitive prim, u16 vtxCount) noexcept {
   if (t_inShadowPass || !g_dynamicShadows.load(std::memory_order_relaxed)) {
     return false;
   }
+  shadow_stats_tick();
   if (prim != GX_TRIANGLES && prim != GX_TRIANGLESTRIP && prim != GX_QUADS) {
+    g_shadowStats.rejPrim.fetch_add(1, std::memory_order_relaxed);
     return false;
   }
   // Hanya model karakter/musuh 3D berskinning dengan detail cukup (hindari arena & partikel kecil)
-  if (g_gxState.projType != GX_PERSPECTIVE || !g_gxState.depthUpdate ||
-      g_gxState.blendMode != GX_BM_NONE || g_gxState.vtxDesc[GX_VA_PNMTXIDX] == GX_NONE) {
+  if (g_gxState.projType != GX_PERSPECTIVE) {
+    g_shadowStats.rejProj.fetch_add(1, std::memory_order_relaxed);
     return false;
   }
-  return vtxCount >= 90 && vtxCount <= 12000;
+  if (!g_gxState.depthUpdate) {
+    g_shadowStats.rejDepth.fetch_add(1, std::memory_order_relaxed);
+    return false;
+  }
+  if (g_gxState.blendMode != GX_BM_NONE) {
+    g_shadowStats.rejBlend.fetch_add(1, std::memory_order_relaxed);
+    return false;
+  }
+  if (g_gxState.vtxDesc[GX_VA_PNMTXIDX] == GX_NONE) {
+    g_shadowStats.rejNoPnMtx.fetch_add(1, std::memory_order_relaxed);
+    return false;
+  }
+  const u16 minVtx = g_shadowDebug ? 24 : 90;
+  if (vtxCount < minVtx) {
+    g_shadowStats.rejSmall.fetch_add(1, std::memory_order_relaxed);
+    return false;
+  }
+  if (vtxCount > 12000) {
+    g_shadowStats.rejBig.fetch_add(1, std::memory_order_relaxed);
+    return false;
+  }
+  g_shadowStats.passed.fetch_add(1, std::memory_order_relaxed);
+  return true;
 }
 
 static bool skip_wii_blob_shadow(u16 vtxCount) noexcept {
@@ -724,12 +786,13 @@ struct PlanarShadowGuard {
     g_gxState.blendFacSrc = GX_BL_SRCALPHA;
     g_gxState.blendFacDst = GX_BL_INVSRCALPHA;
     g_gxState.depthUpdate = false;
-    g_gxState.depthFunc = GX_LEQUAL;
+    g_gxState.depthFunc = g_shadowDebug ? GX_ALWAYS : GX_LEQUAL;
     g_gxState.cullMode = GX_CULL_NONE;
     g_gxState.numTevStages = 1;
     g_gxState.numIndStages = 0;
     g_gxState.alphaCompare = AlphaCompare{};
-    g_gxState.kcolors[0] = Vec4<float>{0.02f, 0.02f, 0.04f, 0.42f};
+    g_gxState.kcolors[0] = g_shadowDebug ? Vec4<float>{1.0f, 0.0f, 0.0f, 0.85f}
+                                         : Vec4<float>{0.02f, 0.02f, 0.04f, 0.42f};
 
     TevStage s0{};
     s0.colorPass = {GX_CC_ZERO, GX_CC_ZERO, GX_CC_ZERO, GX_CC_KONST};
@@ -3816,6 +3879,16 @@ static void handle_draw_unmerged(const CachedPipelineState& pipelineState, GXPri
  g_gxState.stateDirty = false;
 
   if (is_shadow_caster(prim, vtxCount)) {
+    if (g_shadowDebug) {
+      static std::atomic<u32> s_logged{0};
+      if (s_logged.fetch_add(1, std::memory_order_relaxed) < 12) {
+        const auto& pm = g_gxState.pnMtx[0].pos;
+        std::fprintf(stderr,
+                     "[shadowdbg] caster vtx=%u prim=%d Ycol_view=(%.3f %.3f %.3f) t=(%.2f %.2f %.2f)\n",
+                     static_cast<unsigned>(vtxCount), static_cast<int>(prim), pm.m0.m[1], pm.m1.m[1],
+                     pm.m2.m[1], pm.m0.m[3], pm.m1.m[3], pm.m2.m[3]);
+      }
+    }
     PlanarShadowGuard shadowGuard;
     const CachedPipelineState& shadowPipeline = resolve_pipeline_state(prim, fmt);
     if (!shadowPipeline.unsupported) {
