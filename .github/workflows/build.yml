@@ -16,6 +16,9 @@ jobs:
       CCACHE_MAXSIZE: 4G
       CCACHE_BASEDIR: ${{ github.workspace }}
       CCACHE_COMPRESS: "true"
+      # Build ini pakai precompiled header (cmake_pch.hxx.pch). Tanpa ini, ccache menolak
+      # meng-cache file yang memakai PCH, jadi hampir semua compile tetap miss.
+      CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -303,10 +306,28 @@ jobs:
           # (jar resmi dari rilis SDL yang belum ada di daftar checksum). Bukan wrapper kita.
           validate-wrappers: false
 
+      # Kunci debug (~/.android/debug.keystore) disimpan di cache supaya APK dari run berbeda
+      # ditandatangani kunci yang sama dan bisa di-install MENIMPA versi sebelumnya
+      # (save dan data game tidak hilang). Run pertama setelah ini tetap bikin kunci baru.
+      - name: Restore signing key
+        id: signkey
+        uses: actions/cache/restore@v4
+        with:
+          path: /home/runner/.android/debug.keystore
+          key: signing-key-v1
+
       - name: Build Android Release APK
         run: |
           cd app
-          gradle assembleRelease -PbasaraOfflineUpdates -PbasaraVersionCode=109 -PbasaraVersionName=1.0.8.1-shadow
+          gradle assembleRelease -PbasaraOfflineUpdates -PbasaraVersionCode=110 -PbasaraVersionName=1.0.8.1-shadowdbg
+
+      - name: Save signing key (first time only)
+        if: success() && steps.signkey.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: /home/runner/.android/debug.keystore
+          key: signing-key-v1
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
