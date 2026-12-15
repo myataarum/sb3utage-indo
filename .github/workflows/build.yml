@@ -293,11 +293,12 @@ jobs:
           [ -d "$BD/wii_bootstrap" ] && cp -r "$BD/wii_bootstrap" "$ASSETS/"
           true
 
-      # Lokal pakai Gradle 8.7 (tools/setup-android.ps1); runner bisa punya versi lain.
-      - name: Setup Gradle 8.7
+      # Root build.gradle memakai Android Gradle Plugin 8.13.1, yang butuh minimal Gradle 8.13
+      # (tools/setup-android.ps1 masih menyebut 8.7, itu sudah ketinggalan).
+      - name: Setup Gradle 8.13
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '8.7'
+          gradle-version: '8.13'
           # Validasi wrapper menolak gradle-wrapper.jar milik SDL di third_party/deps
           # (jar resmi dari rilis SDL yang belum ada di daftar checksum). Bukan wrapper kita.
           validate-wrappers: false
