@@ -6,17 +6,33 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      # Repo PRIVATE tempat main.dol disimpan (file main.dol di root repo itu).
+      # Token read-only-nya disimpan sebagai Actions secret bernama DOL_TOKEN.
+      DOL_REPO: myataarum/utage-dol
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           submodules: recursive
 
+      # Translasi 28 ribu fungsi + NDK + objek build butuh ruang; buang paket bawaan runner yang nggak dipakai.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /opt/ghc /usr/local/.ghcup /usr/share/swift /usr/local/share/boost \
+                      /opt/hostedtoolcache/CodeQL /usr/local/lib/node_modules || true
+          df -h /
+
       - name: Setup JDK 17
         uses: actions/setup-java@v4
         with:
           java-version: '17'
           distribution: 'temurin'
+
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
 
       # Samain sama build lokal (tools/setup-android.ps1 pakai CMake 4.3.3).
       - name: Install CMake 4.3.3 & Ninja
@@ -33,6 +49,79 @@ jobs:
           SDKMGR="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           yes | "$SDKMGR" --licenses > /dev/null || true
           "$SDKMGR" "ndk;28.2.13676358"
+
+      # main.dol milikmu, diambil dari repo private. Tidak pernah masuk repo publik atau artifact.
+      - name: Fetch main.dol (private repo)
+        env:
+          DOL_TOKEN: ${{ secrets.DOL_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${DOL_TOKEN:-}" ]; then
+            echo "Secret DOL_TOKEN belum dibuat (Settings > Secrets and variables > Actions)." >&2
+            exit 1
+          fi
+          mkdir -p assets/utage/sys
+          curl -fL --retry 2 \
+            -H "Authorization: Bearer $DOL_TOKEN" \
+            -H "Accept: application/vnd.github.raw+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            -o assets/utage/sys/main.dol \
+            "https://api.github.com/repos/$DOL_REPO/contents/main.dol" \
+            || { echo "Gagal ambil main.dol. Cek nama repo (DOL_REPO), file main.dol di root repo itu, dan izin token (Contents: read-only)." >&2; exit 1; }
+          want=$(awk '/sha256:/ {print $2; exit}' config/utage/recomp.yml)
+          have=$(sha256sum assets/utage/sys/main.dol | cut -d' ' -f1)
+          echo "ukuran: $(stat -c%s assets/utage/sys/main.dol) byte"
+          echo "sha256 diharapkan: $want"
+          echo "sha256 didapat   : $have"
+          [ "$want" = "$have" ] || { echo "main.dol bukan revisi S3HJ08 yang dipin recomp.yml" >&2; exit 1; }
+
+      # Sama dengan tools/u-translate.ps1, tapi dipanggil langsung (script itu Windows).
+      # Output translator ke file log; di log CI hanya ekor-nya kalau gagal.
+      - name: Translate DOL to C++ (translator)
+        run: |
+          set -euo pipefail
+          mkdir -p generated/b
+          dotnet build translator/src/Translator.Cli/Translator.Cli.csproj -c Release \
+            -p:TreatWarningsAsErrors=false -p:NuGetAudit=false --nologo -v:q
+          TR=translator/src/Translator.Cli/bin/Release/net8.0/Translator.Cli.dll
+          PROJECT=config/utage/recomp.yml
+          export WII_ALLOW_UNSUPPORTED=1 DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1
+
+          step() {  # step <nama> <args...>
+            local name="$1"; shift
+            local t0=$SECONDS
+            if dotnet "$TR" "$@" > "generated/b/tr-$name.log" 2>&1; then
+              echo "$name: ok, $((SECONDS - t0)) s"
+            else
+              echo "$name: GAGAL, $((SECONDS - t0)) s. 40 baris terakhir:" >&2
+              tail -n 40 "generated/b/tr-$name.log" >&2
+              return 1
+            fi
+          }
+
+          step translate translate-recursive 0x80004050 --project "$PROJECT" \
+            --outdir generated/functions \
+            --output-metadata generated/base_translation_output.json \
+            --production-source-bundle generated/base_translation_sources.bin \
+            --no-function-files --prune-stale --threads "$(nproc)"
+
+          # Utage nggak punya REL, jadi manifest ini boleh gagal (sama seperti u-translate.ps1).
+          step manifest emit-base-manifest --project "$PROJECT" --out build/base \
+            --functions-dir generated/functions \
+            --translation-output-metadata generated/base_translation_output.json \
+            --region J || echo "manifest dilewati"
+
+          step data-init generate-data-init --project "$PROJECT"
+
+          step shards emit-build-shards --project "$PROJECT" \
+            --base-metadata generated/base_translation_output.json \
+            --base-functions-dir generated/functions \
+            --native-source-dir runtime/src \
+            --out generated/build_shards
+
+          test -f generated/build_shards/shards.cmake
+          du -sh generated || true
+          df -h / | tail -1
 
       # Semua pakai bash + curl -f: kalau URL 404 langsung gagal dengan kode HTTP-nya,
       # bukan nyimpen halaman HTML sebagai .tar.gz. Prepare-Dependencies.ps1 sengaja
@@ -202,3 +291,5 @@ jobs:
         with:
           name: SB3Utage-DynamicShadows-APK
           path: app/build/outputs/apk/release/*.apk
+          # Repo publik: artifact bisa diunduh siapa saja yang login. Unduh cepat, lalu hilang sendiri.
+          retention-days: 1
