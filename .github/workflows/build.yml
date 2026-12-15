@@ -18,43 +18,146 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
-      - name: Install NDK 28 & CMake 3.22
+      # Samain sama build lokal (tools/setup-android.ps1 pakai CMake 4.3.3).
+      - name: Install CMake 4.3.3 & Ninja
+        run: |
+          curl -fL --retry 3 -o /tmp/cmake.tgz \
+            https://github.com/Kitware/CMake/releases/download/v4.3.3/cmake-4.3.3-linux-x86_64.tar.gz
+          sudo tar -xzf /tmp/cmake.tgz -C /opt
+          echo "/opt/cmake-4.3.3-linux-x86_64/bin" >> "$GITHUB_PATH"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ninja-build
+
+      - name: Install NDK 28
         run: |
           SDKMGR="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           yes | "$SDKMGR" --licenses > /dev/null || true
-          "$SDKMGR" "ndk;28.2.13676358" "cmake;3.22.1"
-          sudo ln -sf "$ANDROID_HOME/cmake/3.22.1/bin/cmake" /usr/local/bin/cmake
-          sudo ln -sf "$ANDROID_HOME/cmake/3.22.1/bin/ninja" /usr/local/bin/ninja
+          "$SDKMGR" "ndk;28.2.13676358"
 
+      # Semua pakai bash + curl -f: kalau URL 404 langsung gagal dengan kode HTTP-nya,
+      # bukan nyimpen halaman HTML sebagai .tar.gz. Prepare-Dependencies.ps1 sengaja
+      # nggak dipakai (script itu Windows-only: path '\', System32\tar.exe, cppwinrt).
       - name: Fetch Pinned Dependencies & Dawn Android
         run: |
-          mkdir -p third_party/_downloads third_party/deps/dawn_prebuilt_android
-          pwsh -NoProfile -Command '
-            $s = Get-Content tools/setup-android.ps1 -Raw
-            $m = [regex]::Match($s, "https://[^\x27\x22]+dawn-android-aarch64\.tar\.gz")
-            Invoke-WebRequest -Uri $m.Value -OutFile third_party/_downloads/dawn.tar.gz
-          '
-          tar -xf third_party/_downloads/dawn.tar.gz -C third_party/deps/dawn_prebuilt_android
+          set -euo pipefail
+          D=third_party/_downloads
+          T=third_party/deps
+          mkdir -p "$D" "$T"
 
-          python3 - <<'EOF'
-          import re
-          from pathlib import Path
+          # valid <path> <nama-file-asli>  (tipe dicek dari nama asli, bukan dari .part)
+          valid() {
+            case "$2" in
+              *.zip) unzip -tq "$1" >/dev/null 2>&1 ;;
+              *)     tar -tf "$1" >/dev/null 2>&1 ;;
+            esac
+          }
 
-          text = Path("tools/build/Prepare-Dependencies.ps1").read_text(encoding="utf-8")
-          text = text.replace(
-              "Join-Path $env:SystemRoot 'System32\\tar.exe'",
-              "'/usr/bin/tar'"
+          # get <file> <url>...  (coba URL satu per satu)
+          get() {
+            local name="$1" out="$D/$1"; shift
+            [ -s "$out" ] && valid "$out" "$name" && return 0
+            rm -f "$out"
+            local u
+            for u in "$@"; do
+              echo "download $u"
+              if curl -fL --retry 3 --retry-delay 2 -o "$out.part" "$u" && valid "$out.part" "$name"; then
+                mv "$out.part" "$out"
+                return 0
+              fi
+              echo "  gagal / bukan arsip valid, 300 byte pertama:"
+              head -c 300 "$out.part" 2>/dev/null | cat -v || true
+              echo
+              rm -f "$out.part"
+            done
+            echo "GAGAL download $name" >&2
+            return 1
+          }
+
+          # unpack <archive> <dest>  (kalau isinya 1 folder, isinya dinaikin ke dest)
+          unpack() {
+            local tmp; tmp=$(mktemp -d)
+            case "$1" in
+              *.zip) unzip -q "$1" -d "$tmp" ;;
+              *)     tar -xf "$1" -C "$tmp" ;;
+            esac
+            rm -rf "$2"; mkdir -p "$2"
+            if [ "$(find "$tmp" -mindepth 1 -maxdepth 1 | wc -l)" -eq 1 ] \
+               && [ -d "$(find "$tmp" -mindepth 1 -maxdepth 1)" ]; then
+              cp -a "$(find "$tmp" -mindepth 1 -maxdepth 1)"/. "$2"/
+            else
+              cp -a "$tmp"/. "$2"/
+            fi
+            rm -rf "$tmp"
+          }
+
+          # pkg <nama-folder> <file> <url>...
+          pkg() {
+            local name="$1" file="$2"; shift 2
+            [ -d "$T/$name" ] && return 0
+            get "$file" "$@" || return 1
+            unpack "$D/$file" "$T/$name" || return 1
+            echo "Prepared $name"
+          }
+
+          # Dawn Android: URL diambil dari tools/setup-android.ps1 biar ikut pin repo
+          DAWN_URL=$(grep -oE 'https://[^"'\'' ]+dawn-android-aarch64\.tar\.gz' tools/setup-android.ps1 | head -1)
+          echo "Dawn Android: $DAWN_URL"
+          [ -n "$DAWN_URL" ]
+          pkg dawn_prebuilt_android dawn-android-aarch64.tar.gz "$DAWN_URL"
+
+          # Pin sama persis dengan tools/build/Prepare-Dependencies.ps1
+          pkg SDL         SDL3-3.4.4.tar.gz        https://github.com/libsdl-org/SDL/releases/download/release-3.4.4/SDL3-3.4.4.tar.gz
+          pkg abseil-cpp  abseil-cpp-20240722.0.tar.gz  https://github.com/abseil/abseil-cpp/archive/refs/tags/20240722.0.tar.gz
+          pkg fmt         fmt-11.1.4.tar.gz        https://github.com/fmtlib/fmt/archive/refs/tags/11.1.4.tar.gz
+          pkg freetype    freetype-2.14.3.tar.gz   https://files.twilitrealm.dev/freetype-2.14.3.tar.gz \
+                                                   https://download.savannah.gnu.org/releases/freetype/freetype-2.14.3.tar.gz \
+                                                   https://downloads.sourceforge.net/project/freetype/freetype2/2.14.3/freetype-2.14.3.tar.gz
+          pkg imgui       imgui-1.91.9b-docking.tar.gz  https://github.com/ocornut/imgui/archive/refs/tags/v1.91.9b-docking.tar.gz
+          pkg libusb      libusb-1.0.30.tar.bz2    https://github.com/libusb/libusb/releases/download/v1.0.30/libusb-1.0.30.tar.bz2
+          pkg png         libpng-1.6.58.tar.gz     https://github.com/pnggroup/libpng/archive/refs/tags/v1.6.58.tar.gz
+          pkg sqlite3     sqlite-amalgamation-3510300.zip  https://sqlite.org/2026/sqlite-amalgamation-3510300.zip
+          pkg tracy       tracy-a64b9a20.tar.gz    https://github.com/wolfpld/tracy/archive/a64b9a20294d59421a2f57aeca3c6383d8c48169.tar.gz
+          pkg xxhash      xxHash-0.8.4.tar.gz      https://github.com/Cyan4973/xxHash/archive/refs/tags/v0.8.4.tar.gz
+          pkg zlib        zlib-1.3.2.tar.gz        https://github.com/madler/zlib/releases/download/v1.3.2/zlib-1.3.2.tar.gz
+          pkg zstd        zstd-1.5.7.tar.gz        https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz
+
+          ls "$T"
+
+      - name: Configure & Build Native Runtime (Poco M3 + XZ2)
+        run: |
+          NDK_PATH="$ANDROID_HOME/ndk/28.2.13676358"
+          DEPS_DIR="$(pwd)/third_party/deps"
+          CMAKE_ARGS=(
+            -S runtime -B generated/android-build -G Ninja
+            -DCMAKE_TOOLCHAIN_FILE="$NDK_PATH/build/cmake/android.toolchain.cmake"
+            -DANDROID_ABI=arm64-v8a
+            -DANDROID_PLATFORM=android-30
+            -DANDROID_STL=c++_static
+            -DCMAKE_BUILD_TYPE=Release
+            -DCMAKE_C_FLAGS="-march=armv8-a"
+            -DCMAKE_CXX_FLAGS="-march=armv8-a"
+            -DAURORA_DAWN_PROVIDER=package
+            -DAURORA_SDL3_PROVIDER=vendor
+            -DCMAKE_POLICY_DEFAULT_CMP0168=NEW
+            -DMKW_TRANSLATED_COMPILE_JOBS=4
+            -DFETCHCONTENT_SOURCE_DIR_DAWN_PREBUILT="$DEPS_DIR/dawn_prebuilt_android"
           )
-          text = re.sub(
-              r"\$cppWinRt\s*=.*?(?=Write-Host\s+\"Pinned)",
-              "",
-              text,
-              flags=re.S
-          )
-          Path("/tmp/prep.ps1").write_text(text, encoding="utf-8")
-          EOF
+          # Sama kayak tools/b-android.ps1: nama FetchContent = nama folder di-UPPERCASE
+          # (tanda '-' dibiarin, jangan diganti '_'), mbedtls punya nama khusus.
+          for d in "$DEPS_DIR"/*/; do
+            d="${d%/}"
+            name=$(basename "$d")
+            case "$name" in
+              dawn_prebuilt_android|dawn_prebuilt|native_prebuilt|cppwinrt) continue ;;
+              mbedtls) CMAKE_ARGS+=("-DFETCHCONTENT_SOURCE_DIR_MKW_MBEDTLS_UPSTREAM=$d"); continue ;;
+            esac
+            upper=$(echo "$name" | tr '[:lower:]' '[:upper:]')
+            CMAKE_ARGS+=("-DFETCHCONTENT_SOURCE_DIR_${upper}=$d")
+          done
 
-          pwsh -NoProfile -File /tmp/prep.ps1 -Destination "$(pwd)/third_party/deps"
+          cmake --version
+          cmake "${CMAKE_ARGS[@]}"
+          cmake --build generated/android-build --target WiiCompiled --parallel 4
 
       - name: Stage Native Libraries & Assets
         run: |
@@ -81,6 +184,13 @@ jobs:
           done
           [ -f "assets/pipeline/initial_pipeline_cache.db" ] && cp "assets/pipeline/initial_pipeline_cache.db" "$ASSETS/"
           [ -d "$BD/wii_bootstrap" ] && cp -r "$BD/wii_bootstrap" "$ASSETS/"
+          true
+
+      # Lokal pakai Gradle 8.7 (tools/setup-android.ps1); runner bisa punya versi lain.
+      - name: Setup Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
 
       - name: Build Android Release APK
         run: |
@@ -92,4 +202,3 @@ jobs:
         with:
           name: SB3Utage-DynamicShadows-APK
           path: app/build/outputs/apk/release/*.apk
-          
