@@ -606,21 +606,214 @@ static void apply_xf_projection() {
 
   g_gxState.stateDirty = true;
 }
-// ---- PS3-Style Lightweight Planar Dynamic Shadows (Poco M3 / XZ2 friendly) ----
+// ---- PS3-Style Lightweight Planar Dynamic Shadows ----
 static std::atomic<bool> g_dynamicShadows{[] {
   const char* v = std::getenv("BASARA_DYNAMIC_SHADOWS");
   return !(v != nullptr && *v == '0');
 }()};
 static thread_local bool t_inShadowPass = false;
 
-// ---- Build diagnostik (1.0.8.1-shadowdbg) ----
-// BASARA_SHADOW_DEBUG=0 mematikan mode ini. Aktif: bayangan digambar MERAH tanpa depth test
-// (supaya kelihatan di mana hasil pemipihan jatuh) dan ringkasan penolakan ditulis ke log
-// dengan awalan [shadowdbg].
+// Default OFF (false) agar bayangan berwarna hitam lembut, bukan merah diagnostik
 static const bool g_shadowDebug = [] {
   const char* v = std::getenv("BASARA_SHADOW_DEBUG");
-  return !(v != nullptr && *v == '0');
+  return (v != nullptr && *v == '1');
 }();
+
+static bool is_shadow_caster(GXPrimitive prim, u16 vtxCount) noexcept {
+  if (t_inShadowPass || !g_dynamicShadows.load(std::memory_order_relaxed)) {
+    return false;
+  }
+  if (prim != GX_TRIANGLES && prim != GX_TRIANGLESTRIP && prim != GX_QUADS) {
+    return false;
+  }
+  if (g_gxState.projType != GX_PERSPECTIVE || !g_gxState.depthUpdate || g_gxState.blendMode != GX_BM_NONE) {
+    return false;
+  }
+  // Model karakter/musuh 3D berskinning (memiliki PNMTXIDX)
+  if (g_gxState.vtxDesc[GX_VA_PNMTXIDX] == GX_NONE) {
+    return false;
+  }
+  if (vtxCount < 60 || vtxCount > 14000) {
+    return false;
+  }
+  return true;
+}
+
+static bool skip_wii_blob_shadow(u16 vtxCount) noexcept {
+  if (t_inShadowPass || !g_dynamicShadows.load(std::memory_order_relaxed)) {
+    return false;
+  }
+  if (g_gxState.projType != GX_PERSPECTIVE || g_gxState.depthUpdate ||
+      g_gxState.blendMode != GX_BM_BLEND || vtxCount > 24) {
+    return false;
+  }
+  if (g_gxState.numTevStages != 1) {
+    return false;
+  }
+  const GXTexMapID id = g_gxState.tevStages[0].texMapId;
+  if (id >= GX_MAX_TEXMAP) {
+    return false;
+  }
+  const auto& tex = get_texture(id);
+  if (!tex) {
+    return false;
+  }
+  const u32 fmt = tex.texObj.format();
+  const bool isIntensity = (fmt == GX_TF_I4 || fmt == GX_TF_I8 || fmt == GX_TF_IA4 || fmt == GX_TF_IA8);
+  return isIntensity && tex.texObj.width() <= 64 && tex.texObj.height() <= 64;
+}
+
+struct PlanarShadowGuard {
+  std::array<PnMtx, MaxPnMtx> savedPnMtx;
+  GXBlendMode savedBlendMode;
+  GXBlendFactor savedSrc;
+  GXBlendFactor savedDst;
+  bool savedDepthUpdate;
+  GXCompare savedDepthFunc;
+  GXCullMode savedCullMode;
+  u8 savedNumTevStages;
+  u8 savedNumIndStages;
+  TevStage savedStage0;
+  Vec4<float> savedKColor0;
+  AlphaCompare savedAlphaCompare;
+  bool savedStateDirty;
+  u32 savedGen;
+
+  PlanarShadowGuard() noexcept
+      : savedPnMtx(g_gxState.pnMtx),
+        savedBlendMode(g_gxState.blendMode),
+        savedSrc(g_gxState.blendFacSrc),
+        savedDst(g_gxState.blendFacDst),
+        savedDepthUpdate(g_gxState.depthUpdate),
+        savedDepthFunc(g_gxState.depthFunc),
+        savedCullMode(g_gxState.cullMode),
+        savedNumTevStages(g_gxState.numTevStages),
+        savedNumIndStages(g_gxState.numIndStages),
+        savedStage0(g_gxState.tevStages[0]),
+        savedKColor0(g_gxState.kcolors[0]),
+        savedAlphaCompare(g_gxState.alphaCompare),
+        savedStateDirty(g_gxState.stateDirty),
+        savedGen(g_gxState.pipelineStateGeneration) {
+    // 1. Cari posisi telapak kaki (titik terendah pada sumbu Y lokal karakter dalam view-space)
+    // Di GX view-space, kamera menghadap -Z, +Y ke atas.
+    // Kita cari matriks tulang dengan translasi Y paling bawah sebagai titik tumpu lantai (ground plane).
+    u32 lowestIdx = 0;
+    float minViewY = 1e9f;
+    for (u32 i = 0; i < MaxPnMtx; ++i) {
+      const auto& m = g_gxState.pnMtx[i].pos;
+      // Abaikan slot matriks kosong/identitas yang translasinya 0 semua
+      if (m.m0.m[3] == 0.0f && m.m1.m[3] == 0.0f && m.m2.m[3] == 0.0f) {
+        continue;
+      }
+      if (m.m1.m[3] < minViewY) {
+        minViewY = m.m1.m[3];
+        lowestIdx = i;
+      }
+    }
+
+    const auto& footMtx = g_gxState.pnMtx[lowestIdx].pos;
+    // Titik pada bidang lantai (di bawah kaki karakter)
+    const float px = footMtx.m0.m[3];
+    const float py = footMtx.m1.m[3] - 0.15f; // Sedikit di bawah titik pusat sendi kaki/pergelangan
+    const float pz = footMtx.m2.m[3];
+
+    // Normal bidang tanah di view-space:
+    // Karena kamera game action selalu tegak (roll = 0), bidang lantai mendatar di dunia
+    // memiliki normal yang miring sesuai pitch kamera. Kita ekstrak pitch kamera dari vektor
+    // pandangan (arah -Z ke titik kaki):
+    const float distXZ = std::sqrt(px * px + pz * pz);
+    const float camPitchSin = (distXZ > 1e-4f) ? std::clamp(-py / distXZ, -0.85f, 0.85f) : 0.35f;
+    const float camPitchCos = std::sqrt(std::max(0.01f, 1.0f - camPitchSin * camPitchSin));
+
+    // Normal lantai (nx, ny, nz) di view-space (tegak lurus permukaan tanah dunia)
+    const float nx = 0.0f;
+    const float ny = camPitchCos;
+    const float nz = camPitchSin;
+
+    // Arah sinar matahari di view-space (datang dari atas-kanan-depan menuju tanah)
+    float lx = 0.45f;
+    float ly = -0.82f;
+    float lz = -0.35f;
+    // Pastikan dot(N, L) tidak nol agar proyeksi tidak melar tak terhingga
+    float ndotl = nx * lx + ny * ly + nz * lz;
+    if (std::fabs(ndotl) < 0.25f) {
+      ly = -0.85f;
+      ndotl = nx * lx + ny * ly + nz * lz;
+    }
+    const float invNdotL = 1.0f / ndotl;
+    const float d = -(nx * px + ny * py + nz * pz);
+
+    // 2. Bangun Matriks Proyeksi Planar 3x4:
+    // P_shadow = V - ((dot(N, V) + d) / dot(N, L)) * L
+    // Ini memproyeksikan seluruh tubuh 3D karakter secara utuh ke bidang miring lantai (bukan gepeng 1D!)
+    for (u32 i = 0; i < MaxPnMtx; ++i) {
+      auto& m = g_gxState.pnMtx[i].pos;
+      if (m.m0.m[3] == 0.0f && m.m1.m[3] == 0.0f && m.m2.m[3] == 0.0f) {
+        continue;
+      }
+
+      // Hitung dot(N, kolom_j) untuk rotasi (j=0..2) dan translasi (j=3)
+      for (int col = 0; col < 4; ++col) {
+        const float vx = m.m0.m[col];
+        const float vy = m.m1.m[col];
+        const float vz = m.m2.m[col];
+
+        const float distPlane = nx * vx + ny * vy + nz * vz + (col == 3 ? d : 0.0f);
+        const float t = distPlane * invNdotL;
+
+        m.m0.m[col] = vx - t * lx;
+        m.m1.m[col] = vy - t * ly;
+        m.m2.m[col] = vz - t * lz;
+      }
+
+      // Geser sedikit ke arah kamera (+Z di view-space GX) agar bayangan berada tepat di atas
+      // tekstur tanah & tangga tanpa terpotong depth buffer (anti z-fighting / floor clipping)
+      m.m2.m[3] += 0.45f;
+    }
+
+    // 3. Render bayangan sebagai siluet hitam transparan yang menyatu dengan tanah
+    g_gxState.blendMode = GX_BM_BLEND;
+    g_gxState.blendFacSrc = GX_BL_SRCALPHA;
+    g_gxState.blendFacDst = GX_BL_INVSRCALPHA;
+    g_gxState.depthUpdate = false;
+    g_gxState.depthFunc = g_shadowDebug ? GX_ALWAYS : GX_LEQUAL;
+    g_gxState.cullMode = GX_CULL_NONE;
+    g_gxState.numTevStages = 1;
+    g_gxState.numIndStages = 0;
+    g_gxState.alphaCompare = AlphaCompare{};
+    g_gxState.kcolors[0] = g_shadowDebug ? Vec4<float>{1.0f, 0.0f, 0.0f, 0.85f}
+                                         : Vec4<float>{0.0f, 0.0f, 0.0f, 0.48f};
+
+    TevStage s0{};
+    s0.colorPass = {GX_CC_ZERO, GX_CC_ZERO, GX_CC_ZERO, GX_CC_KONST};
+    s0.alphaPass = {GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_KONST};
+    s0.kcSel = GX_TEV_KCSEL_K0;
+    s0.kaSel = GX_TEV_KASEL_K0_A;
+    s0.texMapId = GX_TEXMAP_NULL;
+    s0.texCoordId = GX_TEXCOORD_NULL;
+    s0.channelId = GX_COLOR_NULL;
+    g_gxState.tevStages[0] = s0;
+    mark_pipeline_state_dirty();
+  }
+
+  ~PlanarShadowGuard() noexcept {
+    g_gxState.pnMtx = savedPnMtx;
+    g_gxState.blendMode = savedBlendMode;
+    g_gxState.blendFacSrc = savedSrc;
+    g_gxState.blendFacDst = savedDst;
+    g_gxState.depthUpdate = savedDepthUpdate;
+    g_gxState.depthFunc = savedDepthFunc;
+    g_gxState.cullMode = savedCullMode;
+    g_gxState.numTevStages = savedNumTevStages;
+    g_gxState.numIndStages = savedNumIndStages;
+    g_gxState.tevStages[0] = savedStage0;
+    g_gxState.kcolors[0] = savedKColor0;
+    g_gxState.alphaCompare = savedAlphaCompare;
+    g_gxState.stateDirty = true;
+    g_gxState.pipelineStateGeneration = next_gx_state_epoch();
+  }
+};
+
 
 struct ShadowStats {
   std::atomic<u32> total{0};
@@ -3304,10 +3497,15 @@ bool submit_raw_draw(GXPrimitive prim, GXVtxFmt fmt, const uint8_t* vertices, ui
     return false;
   }
 
-  if (!has_complete_primitive(prim, vtxCount) || skip_effect_draw(vtxCount) ||
-      skip_additive_2d(fmt, vertices, vtxCount, vtxSize)) {
+  if (!has_complete_primitive(prim, vtxCount) || skip_wii_blob_shadow(vtxCount) ||
+      skip_effect_draw(vtxCount) ||
+      skip_additive_2d(fmt, data + pos, vtxCount, vtxSize) ||
+      debug_skip_draw()) {
+    pos += totalVtxBytes;
     return true;
   }
+
+
   const Fill2DStretch fill2DStretch{fill2d_screen_layer(fmt, vertices, vtxCount, vtxSize)};
 
   // This entry point bypasses process(), so it owns the renderer lock itself.
