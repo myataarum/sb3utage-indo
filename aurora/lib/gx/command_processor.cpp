@@ -3824,7 +3824,7 @@ static void handle_draw_unmerged(const CachedPipelineState& pipelineState, GXPri
       t_inShadowPass = false;
     }
   }
-
+}
 
 std::string read_string(const u8* data, u32& pos, u32 size, bool bigEndian) {
   CHECK(pos + 2 <= size, "Aurora string length read overrun");
