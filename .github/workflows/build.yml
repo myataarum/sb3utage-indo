@@ -35,43 +35,26 @@ jobs:
             Invoke-WebRequest -Uri $m.Value -OutFile third_party/_downloads/dawn.tar.gz
           '
           tar -xf third_party/_downloads/dawn.tar.gz -C third_party/deps/dawn_prebuilt_android
-          pwsh -NoProfile -Command '
-            $f = Get-Content tools/build/Prepare-Dependencies.ps1 -Raw
-            $f = $f -replace "Join-Path \$env:SystemRoot '\''System32\\tar\.exe'\''", "'\''/usr/bin/tar'\''"
-            $f = $f -replace "(?s)\$cppWinRt = .*?Write-Host \"Pinned", "Write-Host \"Pinned"
-            Set-Content /tmp/prep.ps1 $f
-          '
-          pwsh -NoProfile -File /tmp/prep.ps1 -Destination "$(pwd)/third_party/deps"
 
+          python3 - <<'EOF'
+          import re
+          from pathlib import Path
 
-      - name: Configure & Build Native Runtime (Poco M3 + XZ2)
-        run: |
-          NDK_PATH="$ANDROID_HOME/ndk/28.2.13676358"
-          DEPS_DIR="$(pwd)/third_party/deps"
-          CMAKE_ARGS=(
-            -S runtime -B generated/android-build -G Ninja
-            -DCMAKE_TOOLCHAIN_FILE="$NDK_PATH/build/cmake/android.toolchain.cmake"
-            -DANDROID_ABI=arm64-v8a
-            -DANDROID_PLATFORM=android-30
-            -DANDROID_STL=c++_static
-            -DCMAKE_BUILD_TYPE=Release
-            -DCMAKE_C_FLAGS="-march=armv8-a"
-            -DCMAKE_CXX_FLAGS="-march=armv8-a"
-            -DAURORA_DAWN_PROVIDER=package
-            -DAURORA_SDL3_PROVIDER=vendor
-            -DCMAKE_POLICY_DEFAULT_CMP0168=NEW
-            -DMKW_TRANSLATED_COMPILE_JOBS=4
-            -DFETCHCONTENT_SOURCE_DIR_DAWN_PREBUILT="$DEPS_DIR/dawn_prebuilt_android"
+          text = Path("tools/build/Prepare-Dependencies.ps1").read_text(encoding="utf-8")
+          text = text.replace(
+              "Join-Path $env:SystemRoot 'System32\\tar.exe'",
+              "'/usr/bin/tar'"
           )
-          for d in "$DEPS_DIR"/*; do
-            name=$(basename "$d")
-            [[ "$name" == "dawn_prebuilt_android" ]] && continue
-            upper=$(echo "$name" | tr '[:lower:]-' '[:upper:]_')
-            CMAKE_ARGS+=("-DFETCHCONTENT_SOURCE_DIR_${upper}=$d")
-          done
+          text = re.sub(
+              r"\$cppWinRt\s*=.*?(?=Write-Host\s+\"Pinned)",
+              "",
+              text,
+              flags=re.S
+          )
+          Path("/tmp/prep.ps1").write_text(text, encoding="utf-8")
+          EOF
 
-          cmake "${CMAKE_ARGS[@]}"
-          cmake --build generated/android-build --target WiiCompiled --parallel 4
+          pwsh -NoProfile -File /tmp/prep.ps1 -Destination "$(pwd)/third_party/deps"
 
       - name: Stage Native Libraries & Assets
         run: |
