@@ -10,6 +10,12 @@ jobs:
       # Repo PRIVATE tempat main.dol disimpan (file main.dol di root repo itu).
       # Token read-only-nya disimpan sebagai Actions secret bernama DOL_TOKEN.
       DOL_REPO: myataarum/utage-dol
+      # ccache: cache berbasis isi file (bukan waktu modifikasi), jadi run berikutnya
+      # cuma compile ulang file yang berubah (mis. command_processor.cpp).
+      CCACHE_DIR: /home/runner/.ccache
+      CCACHE_MAXSIZE: 4G
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_COMPRESS: "true"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -42,7 +48,7 @@ jobs:
           sudo tar -xzf /tmp/cmake.tgz -C /opt
           echo "/opt/cmake-4.3.3-linux-x86_64/bin" >> "$GITHUB_PATH"
           sudo apt-get update -qq
-          sudo apt-get install -y -qq ninja-build
+          sudo apt-get install -y -qq ninja-build ccache
 
       - name: Install NDK 28
         run: |
@@ -212,6 +218,14 @@ jobs:
 
           ls "$T"
 
+      - name: Restore compiler cache
+        uses: actions/cache/restore@v4
+        with:
+          path: /home/runner/.ccache
+          key: ccache-${{ github.run_id }}
+          restore-keys: |
+            ccache-
+
       - name: Configure & Build Native Runtime (Poco M3 + XZ2)
         run: |
           NDK_PATH="$ANDROID_HOME/ndk/28.2.13676358"
@@ -225,6 +239,8 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release
             -DCMAKE_C_FLAGS="-march=armv8-a"
             -DCMAKE_CXX_FLAGS="-march=armv8-a"
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
             -DAURORA_DAWN_PROVIDER=package
             -DAURORA_SDL3_PROVIDER=vendor
             -DCMAKE_POLICY_DEFAULT_CMP0168=NEW
@@ -246,7 +262,9 @@ jobs:
 
           cmake --version
           cmake "${CMAKE_ARGS[@]}"
+          ccache -z
           cmake --build generated/android-build --target WiiCompiled --parallel 4
+          ccache -s || true
 
       - name: Stage Native Libraries & Assets
         run: |
@@ -280,6 +298,9 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
+          # Validasi wrapper menolak gradle-wrapper.jar milik SDL di third_party/deps
+          # (jar resmi dari rilis SDL yang belum ada di daftar checksum). Bukan wrapper kita.
+          validate-wrappers: false
 
       - name: Build Android Release APK
         run: |
@@ -293,3 +314,12 @@ jobs:
           path: app/build/outputs/apk/release/*.apk
           # Repo publik: artifact bisa diunduh siapa saja yang login. Unduh cepat, lalu hilang sendiri.
           retention-days: 1
+
+      # Disimpan walau build gagal di tengah, supaya kerja compile yang sudah selesai nggak hilang.
+      - name: Save compiler cache
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: /home/runner/.ccache
+          key: ccache-${{ github.run_id }}
