@@ -760,9 +760,11 @@ struct PlanarShadowGuard {
         m.m2.m[col] = vz - t * lz;
       }
 
-      // Geser sedikit ke arah kamera (+Z di view-space GX) agar bayangan berada tepat di atas
-      // tekstur tanah & tangga tanpa terpotong depth buffer (anti z-fighting / floor clipping)
-      m.m2.m[3] += 0.45f;
+      // Nudge toward camera (+Z in GX view space) to avoid z-fighting with the ground. Kept small
+      // to reduce "floating" shadows but large enough to beat coplanar depth quantization.
+      m.m2.m[3] += 1.25f;
+      m.m0.m[3] += nx * 0.02f;
+      m.m1.m[3] += ny * 0.02f;
     }
 
     // 3. Render bayangan sebagai siluet hitam transparan yang menyatu dengan tanah
@@ -803,8 +805,9 @@ struct PlanarShadowGuard {
     g_gxState.tevStages[0] = savedStage0;
     g_gxState.kcolors[0] = savedKColor0;
     g_gxState.alphaCompare = savedAlphaCompare;
-    g_gxState.stateDirty = true;
-    g_gxState.pipelineStateGeneration = next_gx_state_epoch();
+    // Restore the exact pipeline-state view so the following normal draw can still hit the memo/merge path.
+    g_gxState.stateDirty = savedStateDirty;
+    g_gxState.pipelineStateGeneration = savedGen;
   }
 };
 
@@ -816,8 +819,11 @@ static bool handle_draw(u8 cmd, const u8* data, u32& pos, u32 size, bool bigEndi
 static bool skip_additive_2d(GXVtxFmt fmt, const u8* vertices, u16 vtxCount, u32 vtxSize) noexcept;
 static bool skip_effect_draw(u16 vtxCount) noexcept;
 static bool handle_aurora(const u8* data, u32& pos, u32 size, bool bigEndian);
-static void brute_force_planar_shadow(GXPrimitive prim, GXVtxFmt fmt, const u8* vertices,
-                                      u16 vtxCount, u32 vtxSize, u32 vtxBytes);
+static bool should_cast_planar_shadow(GXPrimitive prim, GXVtxFmt fmt, const u8* vertices,
+                                       u16 vtxCount, u32 vtxSize, uint16_t& outMask) noexcept;
+static void emit_planar_shadow(GXPrimitive prim, GXVtxFmt fmt, const uint8_t* vertices, u16 vtxCount,
+                               u32 vtxSize, uint32_t vtxBytes, uint16_t matrixMask,
+                               gfx::Range vertRange);
 
 // NSMBW: time spent decoding GX commands (and waiting for the renderer lock first), and draws
 // decoded, for the runtime's BASARA_LOG_FPS breakdown.
@@ -2610,6 +2616,8 @@ struct CachedPipelineState {
   bool nativeList = false;
   // No pipeline (gx pipeline_unsupported): the draw is skipped.
   bool unsupported = false;
+  // Kept for derived passes (planar shadow) so they can tweak config without re-populating from GX state.
+  PipelineConfig config{};
 };
 
 static const CachedPipelineState& cached_pipeline_state(const PipelineConfig& config) {
@@ -2639,6 +2647,7 @@ static const CachedPipelineState& cached_pipeline_state(const PipelineConfig& co
       .shaderInfo = build_shader_info(config.shaderConfig),
       .nativeList = config.shaderConfig.vtxInput && config.shaderConfig.lineMode != 0,
       .unsupported = unsupported,
+      .config = config,
   };
   if (config.shaderConfig.vtxInput) {
     build_vertex_decoder(entry.state.decoder, config.shaderConfig, native_vertex_layout(config.shaderConfig));
@@ -2685,29 +2694,47 @@ static uint32_t vertex_demand(const CachedPipelineState& state, u16 vtxCount, ui
 }
 
 // Pushes a draw's vertices: decoded for vertex-input pipelines, raw for vertex pulling.
-static gfx::Range push_draw_vertices(const CachedPipelineState& state, const uint8_t* vertices, u16 vtxCount,
-                                     uint32_t rawBytes) {
+static const u8* decode_vertices_scratch(const CachedPipelineState& state, const uint8_t* vertices,
+                                         u16 vtxCount, size_t& outBytes) {
   const u32 stride = state.decoder.nativeStride;
   if (stride == 0) {
-    return gfx::push_verts(vertices, rawBytes);
+    outBytes = 0;
+    return vertices;
   }
   // The decoder writes one attribute column at a time; staging is write-combine memory that wants
   // whole sequential lines, so decode into cached memory and copy the result over in one pass.
   static thread_local std::vector<u8> scratch;
-  const size_t bytes = static_cast<size_t>(vtxCount) * stride;
-  if (scratch.size() < bytes) {
-    scratch.resize(bytes);
+  outBytes = static_cast<size_t>(vtxCount) * stride;
+  if (scratch.size() < outBytes) {
+    scratch.resize(outBytes);
   }
   const bool timed = StatTiming() && ++t_decodeCalls % kStatSampleEvery == 0;
   const uint64_t start = timed ? stat_now_ns() : 0;
   decode_vertices(state.decoder, vertices, vtxCount, scratch.data());
-  gfx::Range range;
-  u8* dst = gfx::map_verts_strided(bytes, stride, range);
-  std::memcpy(dst, scratch.data(), bytes);
   if (timed) {
     g_statDecodeNanos.fetch_add((stat_now_ns() - start) * kStatSampleEvery, std::memory_order_relaxed);
   }
+  return scratch.data();
+}
+
+static gfx::Range push_prepared_vertices(const CachedPipelineState& state, const uint8_t* prepared,
+                                         u16 vtxCount, uint32_t rawBytes, size_t preparedBytes = 0) {
+  const u32 stride = state.decoder.nativeStride;
+  if (stride == 0) {
+    return gfx::push_verts(prepared, rawBytes);
+  }
+  const size_t bytes = preparedBytes != 0 ? preparedBytes : static_cast<size_t>(vtxCount) * stride;
+  gfx::Range range;
+  u8* dst = gfx::map_verts_strided(bytes, stride, range);
+  std::memcpy(dst, prepared, bytes);
   return range;
+}
+
+static gfx::Range push_draw_vertices(const CachedPipelineState& state, const uint8_t* vertices, u16 vtxCount,
+                                     uint32_t rawBytes) {
+  size_t preparedBytes = 0;
+  const u8* prepared = decode_vertices_scratch(state, vertices, vtxCount, preparedBytes);
+  return push_prepared_vertices(state, prepared, vtxCount, rawBytes, preparedBytes);
 }
 
 // `state` is the draw's resolve_pipeline_state, resolved once by the caller: each resolve reads the
@@ -3302,7 +3329,6 @@ bool submit_raw_draw(GXPrimitive prim, GXVtxFmt fmt, const uint8_t* vertices, ui
 
   // This entry point bypasses process(), so it owns the renderer lock itself.
   std::unique_lock gpuLock(aurora::renderer_gpu_mutex());
-  brute_force_planar_shadow(prim, fmt, vertices, vtxCount, vtxSize, vertexBytes);
   const CachedPipelineState* state = &resolve_pipeline_state(prim, fmt);
   if (state->unsupported) UNLIKELY {
     note_unsupported_draw(prim, vtxCount);
@@ -3316,7 +3342,14 @@ bool submit_raw_draw(GXPrimitive prim, GXVtxFmt fmt, const uint8_t* vertices, ui
     if (!admit_draw(*state, prim, vtxCount, vertexBytes))
       throw gfx::StagingCapacityError("Raw draw does not fit after capacity submission");
   }
-  const gfx::Range vertRange = push_draw_vertices(*state, vertices, vtxCount, vertexBytes);
+  size_t preparedBytes = 0;
+  const u8* preparedVertices = decode_vertices_scratch(*state, vertices, vtxCount, preparedBytes);
+  uint16_t shadowMask = 0;
+  if (should_cast_planar_shadow(prim, fmt, vertices, vtxCount, vtxSize, shadowMask)) {
+    emit_planar_shadow(*state, prim, fmt, vertices, preparedVertices, preparedBytes, vtxCount, vertexBytes,
+                       shadowMask);
+  }
+  const gfx::Range vertRange = push_prepared_vertices(*state, preparedVertices, vtxCount, vertexBytes, preparedBytes);
   const bool interpolationIdentityActive = frame_interpolation_identity_needed();
   const PnMtxUsage matrixUsage = interpolationIdentityActive
                                      ? pn_mtx_usage(vertices, vtxCount, vtxSize)
@@ -3691,9 +3724,8 @@ static bool handle_draw(u8 cmd, const u8* data, u32& pos, u32 size, bool bigEndi
     }
   }
 
-  // Brute-force planar shadow: duplicate this draw with a flattened matrix palette *before* any
-  // merging can swallow it. The extra decode/upload is deliberate; optimisation comes later.
-  brute_force_planar_shadow(prim, fmt, data + pos, vtxCount, vtxSize, totalVtxBytes);
+  uint16_t shadowMask = 0;
+  const bool wantsShadow = should_cast_planar_shadow(prim, fmt, data + pos, vtxCount, vtxSize, shadowMask);
 
   DrawData* mergeTarget = nullptr;
   // NSMBW debugging: BASARA_NO_MERGE turns draw merging off.
@@ -3744,7 +3776,15 @@ static bool handle_draw(u8 cmd, const u8* data, u32& pos, u32 size, bool bigEndi
   }
   if (!admit_draw(pipelineState, prim, vtxCount, totalVtxBytes, mergeTarget != nullptr)) throw gfx::StagingBatchFull{};
   const uint8_t* vertices = data + pos;
-  gfx::Range vertRange = push_draw_vertices(pipelineState, vertices, vtxCount, totalVtxBytes);
+  size_t preparedBytes = 0;
+  const u8* preparedVertices = decode_vertices_scratch(pipelineState, vertices, vtxCount, preparedBytes);
+  if (wantsShadow) {
+    // Shadow goes under the normal draw. Use the already decoded vertices (or raw stream) so we do
+    // not decode twice; the normal draw reuses the same prepared buffer for its staging upload.
+    emit_planar_shadow(pipelineState, prim, fmt, vertices, preparedVertices, preparedBytes, vtxCount,
+                       totalVtxBytes, shadowMask);
+  }
+  gfx::Range vertRange = push_prepared_vertices(pipelineState, preparedVertices, vtxCount, totalVtxBytes, preparedBytes);
   pos += totalVtxBytes;
   if (auto* lastDraw = mergeTarget) {
       const auto& indexTemplate = cached_index_template(prim, vtxCount);
@@ -3879,55 +3919,146 @@ static void handle_draw_unmerged(const CachedPipelineState& pipelineState, GXPri
 // Brute-force variant: every perspective triangle/quad draw with a live position matrix gets a
 // second, flattened pass. No caster heuristic, no merge exclusion, no vtxCount/blend/depth filter.
 // The cost is a duplicated vertex decode/upload and a shadow pipeline per material.
-static void brute_force_planar_shadow(GXPrimitive prim, GXVtxFmt fmt, const u8* vertices,
-                                      u16 vtxCount, u32 vtxSize, u32 vtxBytes) {
-  ZoneScoped;
+static CachedPipelineState make_shadow_pipeline_state(const CachedPipelineState& base) noexcept {
+  PipelineConfig config = base.config;
+  config.depthCompare = g_shadowDebug;
+  config.depthUpdate = false;
+  config.alphaUpdate = false;
+  config.cullMode = GX_CULL_NONE;
+  config.blendMode = GX_BM_BLEND;
+  config.blendFacSrc = GX_BL_SRCALPHA;
+  config.blendFacDst = GX_BL_INVSRCALPHA;
+  config.blendOp = GX_LO_CLEAR;
+  config.dstAlpha = UINT32_MAX;
+  config.shaderConfig.tevSwapTable = g_gxState.tevSwapTable;
+  config.shaderConfig.tevStageCount = 1;
+  config.shaderConfig.numTexGens = 0;
+  config.shaderConfig.numIndStages = 0;
+  config.shaderConfig.fogType = GX_FOG_NONE;
+  config.shaderConfig.fogRangeAdjust = 0;
+  config.shaderConfig.logicInvert = 0;
+  config.shaderConfig.zTexture = 0;
+  config.shaderConfig.alphaCompare = {};
+  config.shaderConfig.indStages.fill({});
+  config.shaderConfig.colorChannels.fill({});
+  config.shaderConfig.tcgs.fill({});
+  for (u8 i = 0; i < MaxTexCoord; ++i) {
+    config.shaderConfig.tcgs[i].src = static_cast<GXTexGenSrc>(GX_TG_TEX0 + i);
+  }
+  TevStage shadowStage{};
+  shadowStage.colorPass = {GX_CC_ZERO, GX_CC_ZERO, GX_CC_ZERO, GX_CC_KONST};
+  shadowStage.alphaPass = {GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_KONST};
+  shadowStage.colorOp = {GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TEVPREV, true, 0, 0, 0};
+  shadowStage.alphaOp = {GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TEVPREV, true, 0, 0, 0};
+  shadowStage.kcSel = GX_TEV_KCSEL_K0;
+  shadowStage.kaSel = GX_TEV_KASEL_K0_A;
+  shadowStage.texCoordId = GX_TEXCOORD_NULL;
+  shadowStage.texMapId = GX_TEXMAP_NULL;
+  shadowStage.channelId = GX_COLOR_NULL;
+  config.shaderConfig.tevStages.fill({});
+  config.shaderConfig.tevStages[0] = shadowStage;
+  apply_setting_keys(config);
+  return cached_pipeline_state(config);
+}
+
+static bool should_cast_planar_shadow(GXPrimitive prim, GXVtxFmt fmt, const u8* vertices,
+                                      u16 vtxCount, u32 vtxSize, uint16_t& outMask) noexcept {
+  outMask = 0;
   if (t_inShadowPass || !g_dynamicShadows.load(std::memory_order_relaxed)) {
-    return;
+    return false;
   }
   // Render-to-texture passes (light maps, reflections) must not receive shadow silhouettes.
   if (gfx::is_offscreen()) {
-    return;
+    return false;
   }
-  if (g_gxState.projType != GX_PERSPECTIVE) {
-    return;
+  // Refuse during GX clear passes (draws without color writes are common in EFB setup).
+  if (!g_gxState.colorUpdate && !g_gxState.alphaUpdate) {
+    return false;
+  }
+  if (g_gxState.projType != GX_PERSPECTIVE || g_gxState.zTextureOp != GX_ZT_DISABLE) {
+    return false;
   }
   if (prim != GX_TRIANGLES && prim != GX_TRIANGLESTRIP && prim != GX_QUADS && prim != GX_TRIANGLEFAN) {
-    return;
+    return false;
   }
-  if (vertices == nullptr || vtxCount == 0 || vtxBytes == 0) {
-    return;
+  // Cheap character/property filter: skinned character meshes carry direct PNMTXIDX and are drawn as
+  // opaque depth-writing geometry. Static props/UI/decals usually fail one of these checks.
+  if (g_gxState.vtxDesc[GX_VA_PNMTXIDX] != GX_DIRECT) {
+    return false;
+  }
+  if (!g_gxState.depthUpdate || g_gxState.blendMode != GX_BM_NONE || g_gxState.cullMode == GX_CULL_ALL) {
+    return false;
+  }
+  if (vertices == nullptr || vtxCount < 12 || vtxCount > 12000) {
+    return false;
   }
 
-  PnMtxUsage used = pn_mtx_usage(vertices, vtxCount, vtxSize);
-  if (used.mask == 0) {
-    used.mask = static_cast<uint16_t>(1u << std::min<u32>(g_gxState.currentPnMtx, MaxPnMtx - 1));
+  static u32 s_frame = UINT32_MAX;
+  static u32 s_count = 0;
+  static u32 s_lastLogFrame = UINT32_MAX;
+  static u32 s_dropped = 0;
+  const u32 frame = gfx::current_frame();
+  if (frame != s_frame) {
+    if (s_dropped != 0 && (s_lastLogFrame == UINT32_MAX || frame - s_lastLogFrame >= 120)) {
+      Log.warn("Planar shadow cap hit: dropped {} caster draws last frame", s_dropped);
+      s_lastLogFrame = frame;
+    }
+    s_frame = frame;
+    s_count = 0;
+    s_dropped = 0;
+  }
+  constexpr u32 kMaxShadowCastersPerFrame = 192;
+  if (s_count >= kMaxShadowCastersPerFrame) {
+    ++s_dropped;
+    return false;
+  }
+
+  outMask = pn_mtx_mask(vertices, vtxCount, vtxSize);
+  if (outMask == 0) {
+    outMask = static_cast<uint16_t>(1u << std::min<u32>(g_gxState.currentPnMtx, MaxPnMtx - 1));
+  }
+  ++s_count;
+  return true;
+}
+
+static void emit_planar_shadow(const CachedPipelineState& basePipeline, GXPrimitive prim, GXVtxFmt fmt,
+                               const uint8_t* rawVertices, const uint8_t* preparedVertices,
+                               size_t preparedBytes, u16 vtxCount, uint32_t vtxBytes, uint16_t matrixMask) {
+  ZoneScoped;
+  if (matrixMask == 0) {
+    return;
   }
 
   if (g_shadowDebug) {
     static std::atomic<u32> s_logged{0};
     if (s_logged.fetch_add(1, std::memory_order_relaxed) < 12) {
-      const auto& pm = g_gxState.pnMtx[std::countr_zero(static_cast<unsigned>(used.mask))].pos;
+      const u32 slot = static_cast<u32>(std::countr_zero(static_cast<unsigned>(matrixMask)));
+      const auto& pm = g_gxState.pnMtx[slot].pos;
       std::fprintf(stderr,
                    "[shadowdbg] caster vtx=%u prim=%d mask=%04x t=(%.2f %.2f %.2f)\n",
                    static_cast<unsigned>(vtxCount), static_cast<int>(prim),
-                   static_cast<unsigned>(used.mask), pm.m0.m[3], pm.m1.m[3], pm.m2.m[3]);
+                   static_cast<unsigned>(matrixMask), pm.m0.m[3], pm.m1.m[3], pm.m2.m[3]);
     }
   }
 
-  PlanarShadowGuard shadowGuard{used.mask};
-  const CachedPipelineState& shadowPipeline = resolve_pipeline_state(prim, fmt);
+  PlanarShadowGuard shadowGuard{matrixMask};
+  const CachedPipelineState& shadowPipeline = make_shadow_pipeline_state(basePipeline);
   if (shadowPipeline.unsupported) {
     return;
   }
 
-  // The normal draw has not been pushed yet, so this shadow is drawn *under* it. This is best effort:
-  // split_staging_batch() would deadlock under the decoder's renderer lock, so a full batch only
-  // drops the shadow, never the real draw.
+  // The normal draw is pushed after this point, so this shadow is drawn *under* it. This is best
+  // effort: split_staging_batch() would deadlock under the decoder's renderer lock, so a full batch
+  // only drops the shadow, never the real draw.
   if (!admit_draw(shadowPipeline, prim, vtxCount, vtxBytes)) {
     return;
   }
-  const gfx::Range shadowVerts = push_draw_vertices(shadowPipeline, vertices, vtxCount, vtxBytes);
+  gfx::Range shadowVerts;
+  if (basePipeline.decoder.nativeStride == shadowPipeline.decoder.nativeStride && preparedVertices != nullptr) {
+    shadowVerts = push_prepared_vertices(shadowPipeline, preparedVertices, vtxCount, vtxBytes, preparedBytes);
+  } else {
+    shadowVerts = push_draw_vertices(shadowPipeline, rawVertices, vtxCount, vtxBytes);
+  }
 
   const ShadowPassScope shadowScope;
   handle_draw_unmerged(shadowPipeline, prim, fmt, vtxCount, shadowVerts, 0, 0, 0, false);
