@@ -599,6 +599,12 @@ static std::atomic<bool> g_dynamicShadows{[] {
   return !(v != nullptr && *v == '0');
 }()};
 static thread_local bool t_inShadowPass = false;
+struct ShadowPassScope {
+  ShadowPassScope() noexcept { t_inShadowPass = true; }
+  ~ShadowPassScope() noexcept { t_inShadowPass = false; }
+  ShadowPassScope(const ShadowPassScope&) = delete;
+  ShadowPassScope& operator=(const ShadowPassScope&) = delete;
+};
 
 // Default OFF (false) agar bayangan berwarna hitam lembut, bukan merah diagnostik
 static const bool g_shadowDebug = [] {
@@ -606,27 +612,19 @@ static const bool g_shadowDebug = [] {
   return (v != nullptr && *v == '1');
 }();
 
-static bool is_shadow_caster(GXPrimitive prim, u16 vtxCount) noexcept {
-  if (t_inShadowPass || !g_dynamicShadows.load(std::memory_order_relaxed)) {
-    return false;
-  }
-  if (prim != GX_TRIANGLES && prim != GX_TRIANGLESTRIP && prim != GX_QUADS) {
-    return false;
-  }
-  if (g_gxState.projType != GX_PERSPECTIVE || !g_gxState.depthUpdate || g_gxState.blendMode != GX_BM_NONE) {
-    return false;
-  }
-  // Model karakter/musuh 3D berskinning (memiliki PNMTXIDX)
-  if (g_gxState.vtxDesc[GX_VA_PNMTXIDX] == GX_NONE) {
-    return false;
-  }
-  if (vtxCount < 60 || vtxCount > 14000) {
-    return false;
-  }
-  return true;
-}
+// Caster filtering moved into brute_force_planar_shadow(): every perspective draw with a position
+// matrix is eligible now, so merged draws, small per-bone draws and current-matrix draws are not missed.
 
 static bool skip_wii_blob_shadow(u16 vtxCount) noexcept {
+  // Keep the game's own blob shadows as a fallback while the planar pass is being tuned.
+  // BASARA_SHADOW_REPLACE_BLOB=1 restores the old behaviour of suppressing them.
+  static const bool replaceBlob = [] {
+    const char* v = std::getenv("BASARA_SHADOW_REPLACE_BLOB");
+    return v != nullptr && *v == '1';
+  }();
+  if (!replaceBlob) {
+    return false;
+  }
   if (t_inShadowPass || !g_dynamicShadows.load(std::memory_order_relaxed)) {
     return false;
   }
@@ -666,7 +664,7 @@ struct PlanarShadowGuard {
   bool savedStateDirty;
   u32 savedGen;
 
-  PlanarShadowGuard() noexcept
+  explicit PlanarShadowGuard(uint16_t matrixMask) noexcept
       : savedPnMtx(g_gxState.pnMtx),
         savedBlendMode(g_gxState.blendMode),
         savedSrc(g_gxState.blendFacSrc),
@@ -681,12 +679,15 @@ struct PlanarShadowGuard {
         savedAlphaCompare(g_gxState.alphaCompare),
         savedStateDirty(g_gxState.stateDirty),
         savedGen(g_gxState.pipelineStateGeneration) {
-    // 1. Cari posisi telapak kaki (titik terendah pada sumbu Y lokal karakter dalam view-space)
-    // Di GX view-space, kamera menghadap -Z, +Y ke atas.
-    // Kita cari matriks tulang dengan translasi Y paling bawah sebagai titik tumpu lantai (ground plane).
-    u32 lowestIdx = 0;
+    // Only the matrices this draw actually uses may decide the ground plane. Using every slot made
+    // a weapon/decoration or another fighter's bone win the "lowest Y" search and move the plane.
+    const uint16_t mask = matrixMask != 0 ? matrixMask : static_cast<uint16_t>(1u);
+    u32 lowestIdx = MaxPnMtx;
     float minViewY = 1e9f;
     for (u32 i = 0; i < MaxPnMtx; ++i) {
+      if ((mask & (1u << i)) == 0) {
+        continue;
+      }
       const auto& m = g_gxState.pnMtx[i].pos;
       // Abaikan slot matriks kosong/identitas yang translasinya 0 semua
       if (m.m0.m[3] == 0.0f && m.m1.m[3] == 0.0f && m.m2.m[3] == 0.0f) {
@@ -696,6 +697,9 @@ struct PlanarShadowGuard {
         minViewY = m.m1.m[3];
         lowestIdx = i;
       }
+    }
+    if (lowestIdx == MaxPnMtx) {
+      lowestIdx = std::min<u32>(g_gxState.currentPnMtx, MaxPnMtx - 1);
     }
 
     const auto& footMtx = g_gxState.pnMtx[lowestIdx].pos;
@@ -734,6 +738,9 @@ struct PlanarShadowGuard {
     // P_shadow = V - ((dot(N, V) + d) / dot(N, L)) * L
     // Ini memproyeksikan seluruh tubuh 3D karakter secara utuh ke bidang miring lantai (bukan gepeng 1D!)
     for (u32 i = 0; i < MaxPnMtx; ++i) {
+      if ((mask & (1u << i)) == 0) {
+        continue;
+      }
       auto& m = g_gxState.pnMtx[i].pos;
       if (m.m0.m[3] == 0.0f && m.m1.m[3] == 0.0f && m.m2.m[3] == 0.0f) {
         continue;
@@ -809,6 +816,8 @@ static bool handle_draw(u8 cmd, const u8* data, u32& pos, u32 size, bool bigEndi
 static bool skip_additive_2d(GXVtxFmt fmt, const u8* vertices, u16 vtxCount, u32 vtxSize) noexcept;
 static bool skip_effect_draw(u16 vtxCount) noexcept;
 static bool handle_aurora(const u8* data, u32& pos, u32 size, bool bigEndian);
+static void brute_force_planar_shadow(GXPrimitive prim, GXVtxFmt fmt, const u8* vertices,
+                                      u16 vtxCount, u32 vtxSize, u32 vtxBytes);
 
 // NSMBW: time spent decoding GX commands (and waiting for the renderer lock first), and draws
 // decoded, for the runtime's BASARA_LOG_FPS breakdown.
@@ -3293,6 +3302,7 @@ bool submit_raw_draw(GXPrimitive prim, GXVtxFmt fmt, const uint8_t* vertices, ui
 
   // This entry point bypasses process(), so it owns the renderer lock itself.
   std::unique_lock gpuLock(aurora::renderer_gpu_mutex());
+  brute_force_planar_shadow(prim, fmt, vertices, vtxCount, vtxSize, vertexBytes);
   const CachedPipelineState* state = &resolve_pipeline_state(prim, fmt);
   if (state->unsupported) UNLIKELY {
     note_unsupported_draw(prim, vtxCount);
@@ -3681,6 +3691,10 @@ static bool handle_draw(u8 cmd, const u8* data, u32& pos, u32 size, bool bigEndi
     }
   }
 
+  // Brute-force planar shadow: duplicate this draw with a flattened matrix palette *before* any
+  // merging can swallow it. The extra decode/upload is deliberate; optimisation comes later.
+  brute_force_planar_shadow(prim, fmt, data + pos, vtxCount, vtxSize, totalVtxBytes);
+
   DrawData* mergeTarget = nullptr;
   // NSMBW debugging: BASARA_NO_MERGE turns draw merging off.
   static const int noMergeMode = [] {
@@ -3859,25 +3873,64 @@ static void handle_draw_unmerged(const CachedPipelineState& pipelineState, GXPri
   });
  g_gxState.stateDirty = false;
 
-  if (is_shadow_caster(prim, vtxCount)) {
-    if (g_shadowDebug) {
-      static std::atomic<u32> s_logged{0};
-      if (s_logged.fetch_add(1, std::memory_order_relaxed) < 12) {
-        const auto& pm = g_gxState.pnMtx[0].pos;
-        std::fprintf(stderr,
-                     "[shadowdbg] caster vtx=%u prim=%d Ycol_view=(%.3f %.3f %.3f) t=(%.2f %.2f %.2f)\n",
-                     static_cast<unsigned>(vtxCount), static_cast<int>(prim), pm.m0.m[1], pm.m1.m[1],
-                     pm.m2.m[1], pm.m0.m[3], pm.m1.m[3], pm.m2.m[3]);
-      }
-    }
-    PlanarShadowGuard shadowGuard;
-    const CachedPipelineState& shadowPipeline = resolve_pipeline_state(prim, fmt);
-    if (!shadowPipeline.unsupported) {
-      t_inShadowPass = true;
-      handle_draw_unmerged(shadowPipeline, prim, fmt, vtxCount, vertRange, 0, 0, 0, false);
-      t_inShadowPass = false;
+  // Shadows are emitted from handle_draw() before merging; see brute_force_planar_shadow() below.
+}
+
+// Brute-force variant: every perspective triangle/quad draw with a live position matrix gets a
+// second, flattened pass. No caster heuristic, no merge exclusion, no vtxCount/blend/depth filter.
+// The cost is a duplicated vertex decode/upload and a shadow pipeline per material.
+static void brute_force_planar_shadow(GXPrimitive prim, GXVtxFmt fmt, const u8* vertices,
+                                      u16 vtxCount, u32 vtxSize, u32 vtxBytes) {
+  ZoneScoped;
+  if (t_inShadowPass || !g_dynamicShadows.load(std::memory_order_relaxed)) {
+    return;
+  }
+  // Render-to-texture passes (light maps, reflections) must not receive shadow silhouettes.
+  if (gfx::is_offscreen()) {
+    return;
+  }
+  if (g_gxState.projType != GX_PERSPECTIVE) {
+    return;
+  }
+  if (prim != GX_TRIANGLES && prim != GX_TRIANGLESTRIP && prim != GX_QUADS && prim != GX_TRIANGLEFAN) {
+    return;
+  }
+  if (vertices == nullptr || vtxCount == 0 || vtxBytes == 0) {
+    return;
+  }
+
+  PnMtxUsage used = pn_mtx_usage(vertices, vtxCount, vtxSize);
+  if (used.mask == 0) {
+    used.mask = static_cast<uint16_t>(1u << std::min<u32>(g_gxState.currentPnMtx, MaxPnMtx - 1));
+  }
+
+  if (g_shadowDebug) {
+    static std::atomic<u32> s_logged{0};
+    if (s_logged.fetch_add(1, std::memory_order_relaxed) < 12) {
+      const auto& pm = g_gxState.pnMtx[std::countr_zero(static_cast<unsigned>(used.mask))].pos;
+      std::fprintf(stderr,
+                   "[shadowdbg] caster vtx=%u prim=%d mask=%04x t=(%.2f %.2f %.2f)\n",
+                   static_cast<unsigned>(vtxCount), static_cast<int>(prim),
+                   static_cast<unsigned>(used.mask), pm.m0.m[3], pm.m1.m[3], pm.m2.m[3]);
     }
   }
+
+  PlanarShadowGuard shadowGuard{used.mask};
+  const CachedPipelineState& shadowPipeline = resolve_pipeline_state(prim, fmt);
+  if (shadowPipeline.unsupported) {
+    return;
+  }
+
+  // The normal draw has not been pushed yet, so this shadow is drawn *under* it. This is best effort:
+  // split_staging_batch() would deadlock under the decoder's renderer lock, so a full batch only
+  // drops the shadow, never the real draw.
+  if (!admit_draw(shadowPipeline, prim, vtxCount, vtxBytes)) {
+    return;
+  }
+  const gfx::Range shadowVerts = push_draw_vertices(shadowPipeline, vertices, vtxCount, vtxBytes);
+
+  const ShadowPassScope shadowScope;
+  handle_draw_unmerged(shadowPipeline, prim, fmt, vtxCount, shadowVerts, 0, 0, 0, false);
 }
 
 std::string read_string(const u8* data, u32& pos, u32 size, bool bigEndian) {
