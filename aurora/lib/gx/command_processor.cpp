@@ -3920,7 +3920,23 @@ static void handle_draw_unmerged(const CachedPipelineState& pipelineState, GXPri
 // Brute-force variant: every perspective triangle/quad draw with a live position matrix gets a
 // second, flattened pass. No caster heuristic, no merge exclusion, no vtxCount/blend/depth filter.
 // The cost is a duplicated vertex decode/upload and a shadow pipeline per material.
-static CachedPipelineState make_shadow_pipeline_state(const CachedPipelineState& base) noexcept {
+static const CachedPipelineState& make_shadow_pipeline_state(const CachedPipelineState& base) noexcept {
+  // Fast memo: most shadow casters share the same base pipeline (and the same shadow config) for
+  // long runs. This avoids rebuilding/apply_setting_keys/hash lookups on every shadow draw.
+  // Store by value: cached_pipeline_state() returns refs into a direct-mapped table that later
+  // inserts can overwrite.
+  struct Memo {
+    const CachedPipelineState* base = nullptr;
+    HashType baseHash = 0;
+    bool debug = false;
+    bool valid = false;
+    CachedPipelineState shadow{};
+  };
+  static thread_local Memo s;
+  if (s.valid && s.base == &base && s.baseHash == base.configHash && s.debug == g_shadowDebug) {
+    return s.shadow;
+  }
+
   PipelineConfig config = base.config;
   config.depthCompare = g_shadowDebug;
   config.depthUpdate = false;
@@ -3959,7 +3975,12 @@ static CachedPipelineState make_shadow_pipeline_state(const CachedPipelineState&
   config.shaderConfig.tevStages.fill({});
   config.shaderConfig.tevStages[0] = shadowStage;
   apply_setting_keys(config);
-  return cached_pipeline_state(config);
+  s.base = &base;
+  s.baseHash = base.configHash;
+  s.debug = g_shadowDebug;
+  s.shadow = cached_pipeline_state(config);
+  s.valid = true;
+  return s.shadow;
 }
 
 static bool should_cast_planar_shadow(GXPrimitive prim, GXVtxFmt fmt, const u8* vertices,
@@ -3990,7 +4011,8 @@ static bool should_cast_planar_shadow(GXPrimitive prim, GXVtxFmt fmt, const u8* 
   if (!g_gxState.depthUpdate || g_gxState.blendMode != GX_BM_NONE || g_gxState.cullMode == GX_CULL_ALL) {
     return false;
   }
-  if (vertices == nullptr || vtxCount < 12 || vtxCount > 12000) {
+  // Skip tiny sub-meshes (accessories/bone slivers) that explode draw count on Adreno/Tier-0.
+  if (vertices == nullptr || vtxCount < 64 || vtxCount > 12000) {
     return false;
   }
 
@@ -4008,7 +4030,8 @@ static bool should_cast_planar_shadow(GXPrimitive prim, GXVtxFmt fmt, const u8* 
     s_count = 0;
     s_dropped = 0;
   }
-  constexpr u32 kMaxShadowCastersPerFrame = 192;
+  // Hard cap: character models can be hundreds of skinned sub-draws; duplicating them all is too heavy.
+  constexpr u32 kMaxShadowCastersPerFrame = 48;
   if (s_count >= kMaxShadowCastersPerFrame) {
     ++s_dropped;
     return false;
