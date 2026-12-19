@@ -61,6 +61,10 @@ namespace aurora::gx {
 constexpr bool UsePerPixelLighting = false;
 constexpr bool UseReversedZ = true;
 
+// Shared with gfx::SealedFrame so the present worker can reproject without reading guest state.
+using CameraMatrixSnapshot = gfx::CameraMatrixSnapshot;
+const gfx::PostFXCameraMatrices& postfx_camera_matrices() noexcept;
+
 constexpr u32 MaxTextures = GX_MAX_TEXMAP;
 constexpr u32 MaxTluts = 20;
 constexpr u32 MaxTevStages = GX_MAX_TEVSTAGE;
