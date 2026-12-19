@@ -821,9 +821,10 @@ static bool skip_effect_draw(u16 vtxCount) noexcept;
 static bool handle_aurora(const u8* data, u32& pos, u32 size, bool bigEndian);
 static bool should_cast_planar_shadow(GXPrimitive prim, GXVtxFmt fmt, const u8* vertices,
                                        u16 vtxCount, u32 vtxSize, uint16_t& outMask) noexcept;
-static void emit_planar_shadow(GXPrimitive prim, GXVtxFmt fmt, const uint8_t* vertices, u16 vtxCount,
-                               u32 vtxSize, uint32_t vtxBytes, uint16_t matrixMask,
-                               gfx::Range vertRange);
+struct CachedPipelineState;
+static void emit_planar_shadow(const CachedPipelineState& basePipeline, GXPrimitive prim, GXVtxFmt fmt,
+                               const uint8_t* rawVertices, const uint8_t* preparedVertices,
+                               size_t preparedBytes, u16 vtxCount, uint32_t vtxBytes, uint16_t matrixMask);
 
 // NSMBW: time spent decoding GX commands (and waiting for the renderer lock first), and draws
 // decoded, for the runtime's BASARA_LOG_FPS breakdown.
