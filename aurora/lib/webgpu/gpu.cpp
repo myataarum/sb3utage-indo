@@ -124,6 +124,11 @@ GraphicsConfig g_graphicsConfig;
 TextureWithSampler g_frameBuffer;
 TextureWithSampler g_frameBufferResolved;
 TextureWithSampler g_depthBuffer;
+// Present-stage post-processing targets. g_depthResolved is only used when the EFB is multisampled
+// (there is no native depth resolve), so the post pass always sees a single-sample depth image.
+static TextureWithSampler g_depthResolved;
+static TextureWithSampler g_postOutput;
+static wgpu::BindGroup g_postOutputBindGroup;
 
 // EFB -> XFB copy pipeline
 wgpu::BindGroupLayout g_CopyBindGroupLayout;
@@ -1007,6 +1012,595 @@ fn fs_grade(in: VertexOutput) -> @location(0) vec4<f32> {
   g_grade.dirty = true;
 }
 
+// -------------------------------------------------------------------------------------------------
+// Present-stage post processing: one fullscreen pass reading EFB colour + EFB depth. SSAO, bloom,
+// linear depth fog and camera motion blur share the colour/depth taps; no intermediate bloom or
+// noise textures (important on Adreno 610's bandwidth). BASARA_POSTFX=0 bypasses the whole path.
+// -------------------------------------------------------------------------------------------------
+struct PostUniform {
+  Mat4x4<float> invCurrVP{};
+  Mat4x4<float> prevVP{};
+  std::array<float, 4> proj{};   // projection row 2 (A, B), fog start, fog end
+  std::array<float, 4> screen{}; // width, height, 1/width, 1/height
+  std::array<float, 4> weights{}; // fog, motion, bloom, ssao
+  std::array<float, 4> tuning{};  // bloom threshold, SSAO pixel radius, motion scale, HUD rect count
+  std::array<float, 4> extra{};   // fog colour rgb, SSAO world radius
+  std::array<Vec4<float>, 4> hud{};
+};
+static_assert(sizeof(PostUniform) == 272);
+
+struct PostFXSettings {
+  bool enabled = true;
+  float fog = 0.32f;
+  float motion = 0.55f;
+  float bloom = 0.30f;
+  float ssao = 0.30f;
+  float fogStart = 5.f;
+  float fogEnd = 90.f;
+  float threshold = 0.80f;
+  float aoRadiusPx = 6.f;
+  float aoWorldRadius = 2.f;
+  float motionScale = 4.f;
+  uint32_t samples = 10;
+};
+static PostFXSettings s_postfx;
+
+static float postfx_env_float(const char* name, float fallback) noexcept {
+  const char* value = std::getenv(name);
+  if (value == nullptr || *value == '\0') {
+    return fallback;
+  }
+  const float parsed = std::strtof(value, nullptr);
+  return std::isfinite(parsed) ? parsed : fallback;
+}
+
+static void load_postfx_settings() noexcept {
+  const char* enabled = std::getenv("BASARA_POSTFX");
+  s_postfx.enabled = enabled == nullptr || std::strcmp(enabled, "0") != 0;
+  auto strength = [](const char* name, float fallback) {
+    return std::clamp(postfx_env_float(name, fallback), 0.f, 100.f) / 100.f;
+  };
+  s_postfx.fog = strength("BASARA_POSTFX_FOG", 32.f);
+  s_postfx.motion = strength("BASARA_POSTFX_MOTION", 55.f);
+  s_postfx.bloom = strength("BASARA_POSTFX_BLOOM", 30.f);
+  s_postfx.ssao = strength("BASARA_POSTFX_SSAO", 30.f);
+  s_postfx.fogStart = std::max(0.f, postfx_env_float("BASARA_POSTFX_FOG_START", s_postfx.fogStart));
+  s_postfx.fogEnd = std::max(s_postfx.fogStart + 1.f,
+                             postfx_env_float("BASARA_POSTFX_FOG_END", s_postfx.fogEnd));
+  s_postfx.threshold = std::clamp(postfx_env_float("BASARA_POSTFX_BLOOM_THRESHOLD", s_postfx.threshold), 0.f, 4.f);
+  s_postfx.aoRadiusPx = std::clamp(postfx_env_float("BASARA_POSTFX_SSAO_RADIUS", s_postfx.aoRadiusPx), 1.f, 24.f);
+  s_postfx.aoWorldRadius = std::max(0.01f, postfx_env_float("BASARA_POSTFX_SSAO_WORLD", s_postfx.aoWorldRadius));
+  s_postfx.motionScale = std::clamp(postfx_env_float("BASARA_POSTFX_MOTION_SCALE", s_postfx.motionScale), 0.f, 8.f);
+  const int samples = static_cast<int>(postfx_env_float("BASARA_POSTFX_MOTION_SAMPLES", 10.f));
+  s_postfx.samples = samples >= 12 ? 12u : (samples >= 10 ? 10u : 10u);
+}
+
+static wgpu::RenderPipeline g_PostPipelineDepth;
+static wgpu::RenderPipeline g_PostPipelineFloat;
+static wgpu::RenderPipeline g_PostDepthResolvePipeline;
+static wgpu::BindGroupLayout g_PostDepthLayout;
+static wgpu::BindGroupLayout g_PostFloatLayout;
+static wgpu::BindGroupLayout g_PostResolveLayout;
+static wgpu::Buffer g_PostUniformBuffer;
+static wgpu::BindGroup g_PostDepthBindGroup;
+static wgpu::BindGroup g_PostFloatBindGroup;
+static wgpu::BindGroup g_PostResolveBindGroup;
+
+static void replace_all(std::string& source, const char* token, const char* value) noexcept {
+  const std::string needle{token};
+  size_t at = source.find(needle);
+  while (at != std::string::npos) {
+    source.replace(at, needle.size(), value);
+    at = source.find(needle, at + std::strlen(value));
+  }
+}
+
+// Generic 4x4 inverse (row-major), used once per frame to unproject the current depth sample.
+static Mat4x4<float> postfx_inverse(const Mat4x4<float>& m) noexcept {
+  float a[4][8]{};
+  for (size_t row = 0; row < 4; ++row) {
+    for (size_t col = 0; col < 4; ++col) {
+      a[row][col] = m[row][col];
+    }
+    a[row][row + 4] = 1.f;
+  }
+  for (size_t col = 0; col < 4; ++col) {
+    size_t pivot = col;
+    for (size_t row = col + 1; row < 4; ++row) {
+      if (std::abs(a[row][col]) > std::abs(a[pivot][col])) {
+        pivot = row;
+      }
+    }
+    if (std::abs(a[pivot][col]) < 1e-12f) {
+      return {};
+    }
+    if (pivot != col) {
+      for (size_t i = 0; i < 8; ++i) {
+        std::swap(a[pivot][i], a[col][i]);
+      }
+    }
+    const float scale = 1.f / a[col][col];
+    for (size_t i = 0; i < 8; ++i) {
+      a[col][i] *= scale;
+    }
+    for (size_t row = 0; row < 4; ++row) {
+      if (row == col) {
+        continue;
+      }
+      const float factor = a[row][col];
+      for (size_t i = 0; i < 8; ++i) {
+        a[row][i] -= factor * a[col][i];
+      }
+    }
+  }
+  Mat4x4<float> out;
+  for (size_t row = 0; row < 4; ++row) {
+    for (size_t col = 0; col < 4; ++col) {
+      out[row][col] = a[row][col + 4];
+    }
+  }
+  return out;
+}
+
+static std::string postfx_shader_source(bool resolvedDepth) noexcept {
+  static constexpr const char* kSource = R"""(
+struct VertexOutput {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+var<private> positions: array<vec2<f32>, 3> = array<vec2<f32>, 3>(
+    vec2(-1.0, 1.0), vec2(-1.0, -3.0), vec2(3.0, 1.0));
+var<private> uvs: array<vec2<f32>, 3> = array<vec2<f32>, 3>(
+    vec2(0.0, 0.0), vec2(0.0, 2.0), vec2(2.0, 0.0));
+@vertex
+fn vs_main(@builtin(vertex_index) idx: u32) -> VertexOutput {
+    var out: VertexOutput;
+    out.pos = vec4<f32>(positions[idx], 0.0, 1.0);
+    out.uv = uvs[idx];
+    return out;
+}
+
+@group(0) @binding(0) var efb_sampler: sampler;
+@group(0) @binding(1) var efb_texture: texture_2d<f32>;
+%DEPTH_DECL%
+
+struct Post {
+    invCurrVP: mat4x4<f32>,
+    prevVP: mat4x4<f32>,
+    proj: vec4<f32>,
+    screen: vec4<f32>,
+    weights: vec4<f32>,
+    tuning: vec4<f32>,
+    extra: vec4<f32>,
+    hud: array<vec4<f32>, 4>,
+};
+@group(1) @binding(1) var<uniform> post: Post;
+
+fn depth_at(coord: vec2<i32>) -> f32 {
+    return %DEPTH_LOAD%;
+}
+
+fn color_at(uv: vec2<f32>) -> vec3<f32> {
+    // textureLoad keeps this valid for both filterable colour and unfilterable R32Float inputs.
+    let dim = vec2<i32>(textureDimensions(efb_texture));
+    let coord = clamp(vec2<i32>(clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)) * vec2<f32>(dim)),
+                      vec2<i32>(0), dim - vec2<i32>(1));
+    return textureLoad(efb_texture, coord, 0).rgb;
+}
+
+fn depth_at_uv(uv: vec2<f32>) -> f32 {
+    let dim = vec2<i32>(textureDimensions(depth_tex));
+    let coord = clamp(vec2<i32>(clamp(uv, vec2<f32>(0.0), vec2<f32>(0.99999)) * vec2<f32>(dim)),
+                      vec2<i32>(0), dim - vec2<i32>(1));
+    return depth_at(coord);
+}
+
+// Reconstruction from the GX projection row 2: ndc.z ~= -A - B / view_z.
+fn view_distance(depth: f32) -> f32 {
+    let ndcZ = depth * 2.0 - 1.0;
+    return max(-post.proj.y / (ndcZ + post.proj.x + 0.0001), 0.0);
+}
+
+fn hud_mask(uv: vec2<f32>) -> f32 {
+    var keep = 1.0;
+    for (var i = 0u; i < 4u; i = i + 1u) {
+        if (f32(i) >= post.tuning.w) { break; }
+        let r = post.hud[i];
+        if (uv.x >= r.x && uv.x <= r.z && uv.y >= r.y && uv.y <= r.w) { keep = 0.0; }
+    }
+    return keep;
+}
+
+fn ign(pixel: vec2<i32>) -> f32 {
+    let p = vec2<f32>(pixel);
+    return fract(52.9829189 * fract(0.06711056 * p.x + 0.00583715 * p.y));
+}
+
+@fragment
+fn fs_post(in: VertexOutput) -> @location(0) vec4<f32> {
+    let uv = in.uv;
+    let depth = depth_at_uv(uv);
+    let ndcxy = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    // Cleared background (reversed-Z clear is 0) and orthographic HUD pixels are excluded.
+    let valid = select(0.0, 1.0, depth > 0.0001 && depth < 0.9999 && abs(post.proj.y) > 0.00001);
+    let mask = hud_mask(uv) * valid;
+    let viewZ = view_distance(depth);
+
+    var color = color_at(uv);
+
+    // Camera motion blur from the reconstructed world position and the previous view-projection.
+    if (post.weights.y > 0.0 && mask > 0.0) {
+        let clip = vec4<f32>(ndcxy * viewZ, (depth * 2.0 - 1.0) * viewZ, viewZ);
+        let world4 = clip * post.invCurrVP;
+        let world = world4.xyz / world4.w;
+        let prevClip = vec4<f32>(world, 1.0) * post.prevVP;
+        let prevNdc = prevClip.xyz / prevClip.w;
+        let motion = vec2<f32>((ndcxy.x - prevNdc.x) * 0.5, (prevNdc.y - ndcxy.y) * 0.5);
+        if (length(motion * vec2<f32>(post.screen.x, post.screen.y)) > 0.25) {
+            let stride = motion * post.tuning.z / f32(%SAMPLES%u - 1u);
+            var sum = color;
+            for (var s = 1u; s < %SAMPLES%u; s = s + 1u) {
+                sum = sum + color_at(uv + stride * f32(s));
+            }
+            color = sum / f32(%SAMPLES%u);
+        }
+    }
+
+    // Six-tap SSAO with interleaved gradient noise; no external noise texture.
+    if (post.weights.w > 0.0 && mask > 0.0) {
+        let angleBase = ign(vec2<i32>(in.pos.xy)) * 1.04719755;
+        var occlusion = 0.0;
+        for (var s = 0u; s < 6u; s = s + 1u) {
+            let angle = angleBase + f32(s) * 1.04719755;
+            let radius = post.tuning.y * (0.5 + f32(s) / 12.0);
+            let offset = vec2<f32>(cos(angle), sin(angle)) * radius * post.screen.zw;
+            let sampleZ = view_distance(depth_at_uv(uv + offset));
+            let delta = sampleZ - viewZ;
+            occlusion = occlusion + clamp(delta / post.extra.w, 0.0, 1.0) / (1.0 + abs(delta) * 0.05);
+        }
+        color = color * (1.0 - clamp(occlusion / 6.0, 0.0, 1.0) * post.weights.w * mask * 0.75);
+    }
+
+    // Five-tap threshold bloom: one centre tap plus four soft diagonal neighbours.
+    if (post.weights.z > 0.0) {
+        let px = post.screen.zw * 3.0;
+        let taps = array<vec2<f32>, 5>(
+            vec2<f32>(0.0), vec2<f32>(-1.0, -1.0) * px, vec2<f32>(1.0, -1.0) * px,
+            vec2<f32>(-1.0, 1.0) * px, vec2<f32>(1.0, 1.0) * px);
+        var glow = vec3<f32>(0.0);
+        for (var i = 0u; i < 5u; i = i + 1u) {
+            let tap = color_at(uv + taps[i]);
+            let luma = dot(tap, vec3<f32>(0.2126, 0.7152, 0.0722));
+            glow = glow + max(tap - vec3<f32>(post.tuning.x), vec3<f32>(0.0)) *
+                          smoothstep(post.tuning.x, post.tuning.x + 0.25, luma);
+        }
+        color = color + glow * (post.weights.z / 5.0);
+    }
+
+    // Linear depth fog last, so distant geometry fades into the same atmosphere as the glow.
+    let fog = smoothstep(post.proj.z, post.proj.w, viewZ) * post.weights.x * mask;
+    color = mix(color, post.extra.xyz, clamp(fog, 0.0, 1.0));
+    return vec4<f32>(clamp(color, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+}
+)""";
+  std::string source = kSource;
+  if (resolvedDepth) {
+    replace_all(source, "%DEPTH_DECL%", "@group(1) @binding(0) var depth_tex: texture_2d<f32>;");
+    replace_all(source, "%DEPTH_LOAD%", "textureLoad(depth_tex, coord, 0).x");
+  } else {
+    replace_all(source, "%DEPTH_DECL%", "@group(1) @binding(0) var depth_tex: texture_depth_2d;");
+    replace_all(source, "%DEPTH_LOAD%", "textureLoad(depth_tex, coord, 0)");
+  }
+  const std::string samples = std::to_string(s_postfx.samples);
+  replace_all(source, "%SAMPLES%", samples.c_str());
+  return source;
+}
+
+static std::string postfx_resolve_shader_source() noexcept {
+  static constexpr const char* kSource = R"""(
+struct VertexOutput {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+var<private> positions: array<vec2<f32>, 3> = array<vec2<f32>, 3>(
+    vec2(-1.0, 1.0), vec2(-1.0, -3.0), vec2(3.0, 1.0));
+var<private> uvs: array<vec2<f32>, 3> = array<vec2<f32>, 3>(
+    vec2(0.0, 0.0), vec2(0.0, 2.0), vec2(2.0, 0.0));
+@vertex
+fn vs_main(@builtin(vertex_index) idx: u32) -> VertexOutput {
+    var out: VertexOutput;
+    out.pos = vec4<f32>(positions[idx], 0.0, 1.0);
+    out.uv = uvs[idx];
+    return out;
+}
+@group(0) @binding(0) var depth_ms: texture_depth_2d_ms;
+@fragment
+fn fs_resolve(in: VertexOutput) -> @location(0) f32 {
+    let dim = vec2<i32>(textureDimensions(depth_ms));
+    let coord = clamp(vec2<i32>(clamp(in.uv, vec2<f32>(0.0), vec2<f32>(0.99999)) * vec2<f32>(dim)),
+                      vec2<i32>(0), dim - vec2<i32>(1));
+    var depth = 0.0;
+    for (var s = 0u; s < %SAMPLES%u; s = s + 1u) {
+        depth = depth + textureLoad(depth_ms, coord, s);
+    }
+    return depth / f32(%SAMPLES%u);
+}
+)""";
+  std::string source = kSource;
+  const std::string samples = std::to_string(std::max(1u, g_graphicsConfig.msaaSamples));
+  replace_all(source, "%SAMPLES%", samples.c_str());
+  return source;
+}
+
+static wgpu::ShaderModule postfx_module(const std::string& code, const char* label) noexcept {
+  wgpu::ShaderSourceWGSL source{};
+  source.code = code;
+  const wgpu::ShaderModuleDescriptor descriptor{.nextInChain = &source, .label = label};
+  return g_device.CreateShaderModule(&descriptor);
+}
+
+static void create_postfx_pipeline() noexcept {
+  load_postfx_settings();
+  if (!s_postfx.enabled) {
+    return;
+  }
+  const auto make_depth_layout = [](bool resolved) {
+    const std::array entries{
+        wgpu::BindGroupLayoutEntry{
+            .binding = 0,
+            .visibility = wgpu::ShaderStage::Fragment,
+            .texture =
+                wgpu::TextureBindingLayout{
+                    .sampleType = resolved ? wgpu::TextureSampleType::UnfilterableFloat
+                                           : wgpu::TextureSampleType::Depth,
+                    .viewDimension = wgpu::TextureViewDimension::e2D,
+                },
+        },
+        wgpu::BindGroupLayoutEntry{
+            .binding = 1,
+            .visibility = wgpu::ShaderStage::Fragment,
+            .buffer =
+                wgpu::BufferBindingLayout{
+                    .type = wgpu::BufferBindingType::Uniform,
+                    .minBindingSize = sizeof(PostUniform),
+                },
+        },
+    };
+    const wgpu::BindGroupLayoutDescriptor descriptor{
+        .label = resolved ? "Post FX Resolved Depth Layout" : "Post FX Depth Layout",
+        .entryCount = entries.size(),
+        .entries = entries.data(),
+    };
+    return g_device.CreateBindGroupLayout(&descriptor);
+  };
+  g_PostDepthLayout = make_depth_layout(false);
+  g_PostFloatLayout = make_depth_layout(true);
+  const wgpu::BindGroupLayoutEntry resolveEntry{
+      .binding = 0,
+      .visibility = wgpu::ShaderStage::Fragment,
+      .texture =
+          wgpu::TextureBindingLayout{
+              .sampleType = wgpu::TextureSampleType::Depth,
+              .viewDimension = wgpu::TextureViewDimension::e2D,
+          },
+  };
+  const wgpu::BindGroupLayoutDescriptor resolveDescriptor{
+      .label = "Post FX MSAA Depth Resolve Layout",
+      .entryCount = 1,
+      .entries = &resolveEntry,
+  };
+  g_PostResolveLayout = g_device.CreateBindGroupLayout(&resolveDescriptor);
+
+  const wgpu::BufferDescriptor uniformDescriptor{
+      .label = "Post FX Uniform",
+      .usage = wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst,
+      .size = sizeof(PostUniform),
+  };
+  g_PostUniformBuffer = g_device.CreateBuffer(&uniformDescriptor);
+
+  const auto build_pipeline = [&](bool resolved) {
+    auto module = postfx_module(postfx_shader_source(resolved),
+                                resolved ? "Post FX Module (resolved depth)" : "Post FX Module (depth)");
+    const std::array layouts{g_CopyBindGroupLayout, resolved ? g_PostFloatLayout : g_PostDepthLayout};
+    const wgpu::PipelineLayoutDescriptor layoutDescriptor{
+        .bindGroupLayoutCount = layouts.size(),
+        .bindGroupLayouts = layouts.data(),
+    };
+    const std::array targets{wgpu::ColorTargetState{
+        .format = g_graphicsConfig.surfaceConfiguration.format,
+        .writeMask = wgpu::ColorWriteMask::All,
+    }};
+    const wgpu::FragmentState fragment{
+        .module = module,
+        .entryPoint = "fs_post",
+        .targetCount = targets.size(),
+        .targets = targets.data(),
+    };
+    const wgpu::RenderPipelineDescriptor descriptor{
+        .label = resolved ? "Post FX Pipeline (resolved depth)" : "Post FX Pipeline (depth)",
+        .layout = g_device.CreatePipelineLayout(&layoutDescriptor),
+        .vertex = wgpu::VertexState{.module = module, .entryPoint = "vs_main"},
+        .primitive = wgpu::PrimitiveState{.topology = wgpu::PrimitiveTopology::TriangleList},
+        .multisample = wgpu::MultisampleState{.count = 1, .mask = UINT32_MAX},
+        .fragment = &fragment,
+    };
+    return g_device.CreateRenderPipeline(&descriptor);
+  };
+  g_PostPipelineDepth = build_pipeline(false);
+  g_PostPipelineFloat = build_pipeline(true);
+
+  auto resolveModule = postfx_module(postfx_resolve_shader_source(), "Post FX MSAA Depth Resolve Module");
+  const wgpu::PipelineLayoutDescriptor resolveLayoutDescriptor{
+      .bindGroupLayoutCount = 1,
+      .bindGroupLayouts = &g_PostResolveLayout,
+  };
+  const std::array resolveTargets{wgpu::ColorTargetState{
+      .format = wgpu::TextureFormat::R32Float,
+      .writeMask = wgpu::ColorWriteMask::All,
+  }};
+  const wgpu::FragmentState resolveFragment{
+      .module = resolveModule,
+      .entryPoint = "fs_resolve",
+      .targetCount = resolveTargets.size(),
+      .targets = resolveTargets.data(),
+  };
+  const wgpu::RenderPipelineDescriptor resolveDescriptor{
+      .label = "Post FX MSAA Depth Resolve Pipeline",
+      .layout = g_device.CreatePipelineLayout(&resolveLayoutDescriptor),
+      .vertex = wgpu::VertexState{.module = resolveModule, .entryPoint = "vs_main"},
+      .primitive = wgpu::PrimitiveState{.topology = wgpu::PrimitiveTopology::TriangleList},
+      .multisample = wgpu::MultisampleState{.count = 1, .mask = UINT32_MAX},
+      .fragment = &resolveFragment,
+  };
+  g_PostDepthResolvePipeline = g_device.CreateRenderPipeline(&resolveDescriptor);
+}
+
+bool postfx_enabled() noexcept { return s_postfx.enabled && g_PostPipelineDepth; }
+
+const TextureWithSampler& postfx_output() noexcept { return g_postOutput; }
+
+// Recreates the post output and (when needed) the single-sample depth resolve target. Called on
+// every resize, including cache hits, so a restored EFB cache entry cannot leave stale sizes.
+static void ensure_postfx_targets(uint32_t width, uint32_t height, uint32_t msaaSamples) noexcept {
+  if (!postfx_enabled()) {
+    return;
+  }
+  if (g_postOutput.size.width == width && g_postOutput.size.height == height) {
+    return;
+  }
+  const wgpu::Extent3D size{width, height, 1};
+  const wgpu::TextureDescriptor colorDescriptor{
+      .label = "Post FX Output",
+      .usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopySrc,
+      .dimension = wgpu::TextureDimension::e2D,
+      .size = size,
+      .format = g_graphicsConfig.surfaceConfiguration.format,
+      .mipLevelCount = 1,
+      .sampleCount = 1,
+  };
+  auto color = g_device.CreateTexture(&colorDescriptor);
+  g_postOutput = TextureWithSampler{
+      .texture = color,
+      .view = color.CreateView(),
+      .size = size,
+      .format = g_graphicsConfig.surfaceConfiguration.format,
+      .sampler = g_frameBuffer.sampler,
+  };
+  g_postOutputBindGroup = create_copy_bind_group(g_postOutput);
+
+  const auto bind_post_depth = [&](wgpu::BindGroupLayout layout, const wgpu::TextureView& view) {
+    const std::array entries{
+        wgpu::BindGroupEntry{.binding = 0, .textureView = view},
+        wgpu::BindGroupEntry{
+            .binding = 1,
+            .buffer = g_PostUniformBuffer,
+            .size = sizeof(PostUniform),
+        },
+    };
+    const wgpu::BindGroupDescriptor descriptor{
+        .layout = layout,
+        .entryCount = entries.size(),
+        .entries = entries.data(),
+    };
+    return g_device.CreateBindGroup(&descriptor);
+  };
+  g_PostDepthBindGroup = bind_post_depth(g_PostDepthLayout, g_depthBuffer.view);
+  g_PostFloatBindGroup = {};
+  g_PostResolveBindGroup = {};
+  g_depthResolved = {};
+  if (msaaSamples > 1) {
+    const wgpu::TextureDescriptor depthDescriptor{
+        .label = "Post FX Resolved Depth",
+        .usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::TextureBinding,
+        .dimension = wgpu::TextureDimension::e2D,
+        .size = size,
+        .format = wgpu::TextureFormat::R32Float,
+        .mipLevelCount = 1,
+        .sampleCount = 1,
+    };
+    auto resolved = g_device.CreateTexture(&depthDescriptor);
+    g_depthResolved = TextureWithSampler{
+        .texture = resolved,
+        .view = resolved.CreateView(),
+        .size = size,
+        .format = wgpu::TextureFormat::R32Float,
+    };
+    const wgpu::BindGroupEntry entry{.binding = 0, .textureView = g_depthBuffer.view};
+    const wgpu::BindGroupDescriptor descriptor{
+        .layout = g_PostResolveLayout,
+        .entryCount = 1,
+        .entries = &entry,
+    };
+    g_PostResolveBindGroup = g_device.CreateBindGroup(&descriptor);
+    g_PostFloatBindGroup = bind_post_depth(g_PostFloatLayout, g_depthResolved.view);
+  }
+}
+
+wgpu::BindGroup encode_postfx(const wgpu::CommandEncoder& encoder, const wgpu::BindGroup& colorSource,
+                               const PostFXFrame& frame) noexcept {
+  if (!postfx_enabled() || !colorSource || !g_postOutputBindGroup || !g_PostDepthBindGroup) {
+    return {};
+  }
+  PostUniform uniform;
+  uniform.invCurrVP = postfx_inverse(frame.currentViewProj);
+  uniform.prevVP = frame.previousViewProj;
+  // Depth unprojection uses the raw GX row 2: ndc.z = -A - B / viewZ for both the flipped
+  // (reversed-Z) and unflipped projections, so z = -B / (ndc.z + A).
+  uniform.proj = {frame.projectionRow2[2], frame.projectionRow2[3], s_postfx.fogStart, s_postfx.fogEnd};
+  uniform.screen = {static_cast<float>(g_postOutput.size.width), static_cast<float>(g_postOutput.size.height),
+                    1.f / static_cast<float>(g_postOutput.size.width),
+                    1.f / static_cast<float>(g_postOutput.size.height)};
+  const bool hasDepth = std::abs(uniform.proj[1]) > 1e-5f;
+  uniform.weights = {s_postfx.fog, hasDepth && frame.hasCamera ? s_postfx.motion : 0.f, s_postfx.bloom,
+                     hasDepth ? s_postfx.ssao : 0.f};
+  uniform.tuning = {s_postfx.threshold, s_postfx.aoRadiusPx, s_postfx.motionScale,
+                    static_cast<float>(std::min<uint32_t>(frame.hudRectCount, 4))};
+  uniform.extra = {0.55f, 0.65f, 0.75f, s_postfx.aoWorldRadius};
+  uniform.hud = frame.hudRects;
+  g_queue.WriteBuffer(g_PostUniformBuffer, 0, &uniform, sizeof(uniform));
+
+  const bool resolved = g_graphicsConfig.msaaSamples > 1;
+  if (resolved && (!g_depthResolved || !g_PostResolveBindGroup || !g_PostFloatBindGroup)) {
+    return {};
+  }
+  if (resolved) {
+    const std::array attachments{wgpu::RenderPassColorAttachment{
+        .view = g_depthResolved.view,
+        .loadOp = wgpu::LoadOp::Clear,
+        .storeOp = wgpu::StoreOp::Store,
+        .clearValue = wgpu::Color{0.0, 0.0, 0.0, 1.0},
+    }};
+    const wgpu::RenderPassDescriptor descriptor{
+        .label = "Post FX MSAA Depth Resolve",
+        .colorAttachmentCount = attachments.size(),
+        .colorAttachments = attachments.data(),
+    };
+    const auto pass = encoder.BeginRenderPass(&descriptor);
+    pass.SetPipeline(g_PostDepthResolvePipeline);
+    pass.SetBindGroup(0, g_PostResolveBindGroup, 0, nullptr);
+    pass.Draw(3);
+    pass.End();
+  }
+
+  const std::array attachments{wgpu::RenderPassColorAttachment{
+      .view = g_postOutput.view,
+      .loadOp = wgpu::LoadOp::Clear,
+      .storeOp = wgpu::StoreOp::Store,
+  }};
+  const wgpu::RenderPassDescriptor descriptor{
+      .label = "Post FX Pass",
+      .colorAttachmentCount = attachments.size(),
+      .colorAttachments = attachments.data(),
+  };
+  const auto pass = encoder.BeginRenderPass(&descriptor);
+  pass.SetPipeline(resolved ? g_PostPipelineFloat : g_PostPipelineDepth);
+  pass.SetBindGroup(0, colorSource, 0, nullptr);
+  pass.SetBindGroup(1, resolved ? g_PostFloatBindGroup : g_PostDepthBindGroup, 0, nullptr);
+  pass.Draw(3);
+  pass.End();
+  return g_postOutputBindGroup;
+}
+
 bool prepare_color_grade() noexcept {
   if (!g_GradePipeline) {
     return false;
@@ -1545,6 +2139,7 @@ static bool initialize_once(AuroraBackend auroraBackend) {
       .maxTextureDimension2D = maxTextureDimension2D,
   };
   create_copy_pipeline();
+  create_postfx_pipeline();
   {
     window::SurfaceLock surfaceLock;
     resize_swapchain(size.fb_width, size.fb_height, size.native_fb_width, size.native_fb_height, true);
@@ -1709,6 +2304,19 @@ void shutdown() {
   g_frameBuffer = {};
   g_frameBufferResolved = {};
   g_depthBuffer = {};
+  g_depthResolved = {};
+  g_postOutput = {};
+  g_postOutputBindGroup = {};
+  g_PostDepthBindGroup = {};
+  g_PostFloatBindGroup = {};
+  g_PostResolveBindGroup = {};
+  g_PostUniformBuffer = {};
+  g_PostDepthLayout = {};
+  g_PostFloatLayout = {};
+  g_PostResolveLayout = {};
+  g_PostPipelineDepth = {};
+  g_PostPipelineFloat = {};
+  g_PostDepthResolvePipeline = {};
   g_queue = {};
   g_surface = {};
   g_device = {};
@@ -1861,6 +2469,7 @@ void resize_swapchain(uint32_t width, uint32_t height, uint32_t native_width, ui
       g_frameBufferResolved = entry.frameBufferResolved;
       g_depthBuffer = entry.depthBuffer;
       g_CopyBindGroup = entry.copyBindGroup;
+      ensure_postfx_targets(render_width, render_height, msaaSamples);
       return;
     }
   }
@@ -1868,6 +2477,7 @@ void resize_swapchain(uint32_t width, uint32_t height, uint32_t native_width, ui
   g_frameBufferResolved = msaaSamples > 1 ? create_render_texture(render_width, render_height, false) : TextureWithSampler{};
   g_depthBuffer = create_depth_texture(render_width, render_height);
   g_CopyBindGroup = create_copy_bind_group(present_source());
+  ensure_postfx_targets(render_width, render_height, msaaSamples);
   if (g_efbTargetCache.size() >= 4) {
     g_efbTargetCache.erase(g_efbTargetCache.begin());
   }

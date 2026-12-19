@@ -32,6 +32,17 @@ struct PresentSource {
   wgpu::Extent3D size;
   wgpu::TextureFormat format;
 };
+// Inputs the present-stage post pass needs from the sealed frame. Matrices are captured by
+// gfx::end_batch_impl while GX state is live; the encoder thread only reads this copy.
+struct PostFXFrame {
+  Mat4x4<float> previousViewProj{};
+  Mat4x4<float> currentViewProj{};
+  Mat4x4<float> projection{};
+  Vec4<float> projectionRow2{}; // raw GX row 2 (A, B), used for depth unprojection
+  std::array<Vec4<float>, 4> hudRects{};
+  uint32_t hudRectCount = 0;
+  bool hasCamera = false;
+};
 struct Viewport {
   float left;
   float top;
@@ -126,6 +137,14 @@ PresentSource current_present_source() noexcept;
 void set_present_source_override(wgpu::BindGroup bindGroup, wgpu::Texture texture, wgpu::Extent3D size,
                                  wgpu::TextureFormat format) noexcept;
 void clear_present_source_override() noexcept;
+
+// Single fullscreen post pass (SSAO + bloom + linear depth fog + camera motion blur). BASARA_POSTFX=0
+// bypasses it entirely; encode_postfx then returns an empty bind group and the plain copy is used.
+bool postfx_enabled() noexcept;
+const TextureWithSampler& postfx_output() noexcept;
+wgpu::BindGroup encode_postfx(const wgpu::CommandEncoder& encoder, const wgpu::BindGroup& colorSource,
+                              const PostFXFrame& frame) noexcept;
+
 wgpu::BindGroup create_copy_bind_group(const TextureWithSampler& source);
 wgpu::BindGroup create_copy_bind_group(wgpu::TextureView sourceView, wgpu::Sampler sampler);
 Viewport calculate_present_viewport(uint32_t surface_width, uint32_t surface_height, uint32_t content_width,
