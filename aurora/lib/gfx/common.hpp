@@ -302,6 +302,25 @@ void end_frame(const wgpu::CommandEncoder& cmd);
 void end_batch(const wgpu::CommandEncoder& cmd);
 uint32_t current_frame() noexcept;
 
+// Camera/projection state latched for the present-stage post pass. GX has no separate view
+// matrix: the selected PN matrix is the model-view matrix, so viewProj = view * proj in the
+// row-vector convention used by the generated vertex shaders (`pos * view * proj`).
+struct CameraMatrixSnapshot {
+  Mat4x4<float> viewProj{};
+  Mat4x4<float> proj{}; // effective projection actually uploaded to GX draws, for reprojection
+  Vec4<float> projRow2{}; // raw GX projection row 2 (A, B), for depth unprojection in the post pass
+  uint32_t frame = 0;
+  bool valid = false;
+};
+struct PostFXCameraMatrices {
+  CameraMatrixSnapshot previous;
+  CameraMatrixSnapshot current;
+  // Orthographic (HUD) scissor rectangles in normalized top-left UV (x0, y0, x1, y1).
+  // The post pass uses them to keep 2D overlays out of motion blur / fog / SSAO.
+  std::array<Vec4<float>, 4> hudRects{};
+  uint32_t hudRectCount = 0;
+};
+
 // One frame's recorded render passes, detached from the guest-visible
 // recording state. The contents are private to common.cpp.
 struct SealedFrameData;
@@ -318,6 +337,7 @@ public:
   SealedFrame& operator=(const SealedFrame&) = delete;
 
   [[nodiscard]] SealedFrameData& data() const noexcept { return *m_data; }
+  [[nodiscard]] const PostFXCameraMatrices& camera_matrices() const noexcept;
 
 private:
   std::unique_ptr<SealedFrameData> m_data;

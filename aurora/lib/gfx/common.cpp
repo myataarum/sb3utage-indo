@@ -189,6 +189,7 @@ static wgpu::Limits g_cachedLimits;
 // Advanced once per logical frame in the seal prologue, under the renderer GPU mutex and with the
 // producer blocked, so every later reader sees a value that no longer moves.
 static uint32_t g_frameIndex = UINT32_MAX;
+
 wgpu::BindGroupLayout g_staticBindGroupLayout;
 wgpu::BindGroup g_staticBindGroup;
 wgpu::BindGroupLayout g_uniformBindGroupLayout;
@@ -297,11 +298,13 @@ static void recycle_render_passes(std::vector<RenderPass>& passes) noexcept {
 
 struct SealedFrameData {
   depth_peek::FrameMapping depthMapping;
+  PostFXCameraMatrices camera;
   DebugFrameData debug;
   std::vector<RenderPass> passes;
 };
 
 SealedFrame::SealedFrame() : m_data(std::make_unique<SealedFrameData>()) {}
+const PostFXCameraMatrices& SealedFrame::camera_matrices() const noexcept { return m_data->camera; }
 SealedFrame::~SealedFrame() = default;
 SealedFrame::SealedFrame(SealedFrame&&) noexcept = default;
 SealedFrame& SealedFrame::operator=(SealedFrame&&) noexcept = default;
@@ -316,6 +319,104 @@ static RenderPass& push_render_pass(RenderPass&& pass) {
 // The producer may build the next frame's GX stream while the worker prepares the target, and
 // this is the only renderer-owned property that path queries, so publish it explicitly.
 static std::atomic_bool g_inOffscreen{false};
+
+// Present-stage post-processing camera history. Captured on the producer while GX state is live,
+// sealed into SealedFrame, and never read from the encoder thread.
+namespace gx {
+static gfx::PostFXCameraMatrices s_postfxCamera;
+static gfx::CameraMatrixSnapshot s_pendingCamera;
+static std::array<Vec4<float>, 4> s_pendingHudRects;
+static uint32_t s_pendingHudCount = 0;
+
+static Mat4x4<float> postfx_effective_projection() noexcept {
+  const auto& vp = g_gxState.renderViewport;
+  const bool flip = (vp.znear <= vp.zfar) == UseReversedZ;
+  Mat4x4<float> proj = g_gxState.proj;
+  for (size_t i = 0; i < 4; ++i) {
+    proj.m2[i] = flip ? -proj.m2[i] : (proj.m2[i] + proj.m3[i]);
+  }
+  return proj;
+}
+
+void begin_postfx_frame() noexcept {
+  // Keep the last valid 3D camera across purely-2D frames; only the HUD mask is frame-local.
+  s_pendingHudRects = {};
+  s_pendingHudCount = 0;
+}
+
+// Called once per recorded GX draw. Only the first perspective draw supplies the frame's camera;
+// orthographic draws contribute HUD rectangles for the blur/fog mask.
+void note_postfx_draw() noexcept {
+  if (g_inOffscreen) {
+    return;
+  }
+  const auto& vp = g_gxState.renderViewport;
+  if (vp.width <= 0.f || vp.height <= 0.f) {
+    return;
+  }
+  if (g_gxState.projType == GX_PERSPECTIVE && !s_pendingCamera.valid) {
+    const u32 slot = std::min(g_gxState.currentPnMtx, static_cast<u32>(MaxPnMtx) - 1);
+    const Mat4x4<float> proj = postfx_effective_projection();
+    s_pendingCamera.proj = proj;
+    s_pendingCamera.projRow2 = g_gxState.proj.m2;
+    s_pendingCamera.viewProj = g_gxState.pnMtx[slot].pos.to4x4() * proj;
+    s_pendingCamera.frame = gfx::current_frame();
+    s_pendingCamera.valid = true;
+  } else if (g_gxState.projType == GX_ORTHOGRAPHIC) {
+    const auto& sc = g_gxState.renderScissor;
+    if (sc.width <= 0 || sc.height <= 0) {
+      return;
+    }
+    // Normalize against the EFB (which is what the post pass samples), not the logical viewport.
+    const float fbWidth = static_cast<float>(std::max(1u, webgpu::g_frameBuffer.size.width));
+    const float fbHeight = static_cast<float>(std::max(1u, webgpu::g_frameBuffer.size.height));
+    const Vec4<float> rect{
+        std::clamp(static_cast<float>(sc.x) / fbWidth, 0.f, 1.f),
+        std::clamp(1.f - static_cast<float>(sc.y + sc.height) / fbHeight, 0.f, 1.f),
+        std::clamp(static_cast<float>(sc.x + sc.width) / fbWidth, 0.f, 1.f),
+        std::clamp(1.f - static_cast<float>(sc.y) / fbHeight, 0.f, 1.f),
+    };
+    if (rect.z <= rect.x || rect.w <= rect.y || (rect.z - rect.x) * (rect.w - rect.y) > 0.85f) {
+      return; // A full-screen 2D layer is not a useful exclusion mask.
+    }
+    for (uint32_t i = 0; i < s_pendingHudCount; ++i) {
+      if (s_pendingHudRects[i] == rect) {
+        return;
+      }
+    }
+    if (s_pendingHudCount < s_pendingHudRects.size()) {
+      s_pendingHudRects[s_pendingHudCount++] = rect;
+    } else {
+      // Replace the smallest rectangle; large HUD regions matter more.
+      uint32_t smallest = 0;
+      float smallestArea = (s_pendingHudRects[0].z - s_pendingHudRects[0].x) *
+                           (s_pendingHudRects[0].w - s_pendingHudRects[0].y);
+      for (uint32_t i = 1; i < s_pendingHudRects.size(); ++i) {
+        const float area = (s_pendingHudRects[i].z - s_pendingHudRects[i].x) *
+                           (s_pendingHudRects[i].w - s_pendingHudRects[i].y);
+        if (area < smallestArea) {
+          smallest = i;
+          smallestArea = area;
+        }
+      }
+      s_pendingHudRects[smallest] = rect;
+    }
+  }
+}
+
+void capture_camera_matrix_snapshot(uint32_t frame) noexcept {
+  s_postfxCamera.previous = s_postfxCamera.current;
+  s_postfxCamera.current = s_pendingCamera;
+  s_postfxCamera.current.frame = frame;
+  s_postfxCamera.hudRects = s_pendingHudRects;
+  s_postfxCamera.hudRectCount = s_pendingHudCount;
+  s_pendingHudRects = {};
+  s_pendingHudCount = 0;
+}
+
+const gfx::PostFXCameraMatrices& postfx_camera_matrices() noexcept { return s_postfxCamera; }
+} // namespace gx
+
 static std::optional<RenderPass> g_suspendedEfbPass;
 static Viewport g_suspendedEfbViewport;
 static ClipRect g_suspendedEfbScissor;
@@ -559,6 +660,9 @@ gx::DrawData* get_last_draw_command() {
 }
 
 static void push_draw_command(ShaderDrawCommand data) {
+  if (data.type == ShaderType::GX) {
+    gx::note_postfx_draw();
+  }
   push_command(CommandType::Draw, Command::Data{.draw = data});
   ++g_drawCallCount;
 }
@@ -1530,6 +1634,7 @@ static bool begin_frame_impl(bool clearEfb, bool capacityResume = false) {
   g_mergedDrawCallCount = 0;
   if (clearEfb) {
     gx::begin_frame_interpolation();
+    gx::begin_postfx_frame();
   }
   discard_suspended_efb_pass();
   if (!capacityResume) webgpu::clear_present_source_override();
@@ -1654,6 +1759,7 @@ static void end_batch_impl(const wgpu::CommandEncoder& cmd, bool advanceFrame) {
   ASSERT(!advanceFrame || !g_inOffscreen, "end_frame called while offscreen rendering is active");
   if (advanceFrame) {
     gx::finalize_frame_interpolation();
+    gx::capture_camera_matrix_snapshot(g_frameIndex);
   } else {
     // Mid-frame batch split: the staging buffer is about to be unmapped and rotated, so pending
     // interpolation tasks pointing into it would dangle. Tie the clear to the rotation itself.
@@ -2107,6 +2213,7 @@ static void render_impl(std::vector<RenderPass>& renderPasses, wgpu::CommandEnco
 
 void seal_frame(SealedFrame& out) noexcept {
   out.data().depthMapping = depth_peek::capture_frame_mapping();
+  out.data().camera = gx::postfx_camera_matrices();
   ZoneScoped;
   // The encode that could still have been holding these has completed: the
   // producer joins the worker's DONE phase before it seals another frame.
