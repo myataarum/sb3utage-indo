@@ -1496,29 +1496,42 @@ wgpu::BindGroup encode_presentation_snapshot(wgpu::CommandEncoder& encoder,
                                               const webgpu::PresentSource& presentSource,
                                               const PresentationImage& image,
                                               bool includeImGui, bool metalfxEnabled,
+                                              const webgpu::PostFXFrame* postfxFrame,
                                               const wgpu::BindGroup* cachedMetalFXOutput = nullptr) {
   ZoneScoped;
+  // The post pass runs once per presentation snapshot, right before the final copy/upscale. It
+  // reads the latched EFB colour source and EFB depth; a GXCopyDisp display copy is only a colour
+  // source, so the post output becomes the source for everything downstream.
+  webgpu::PresentSource postSource = presentSource;
+  if (postfxFrame && !(cachedMetalFXOutput && *cachedMetalFXOutput) && webgpu::postfx_enabled()) {
+    if (auto post = webgpu::encode_postfx(encoder, presentSource.bindGroup, *postfxFrame)) {
+      postSource.bindGroup = post;
+      postSource.texture = webgpu::postfx_output().texture;
+      postSource.size = webgpu::postfx_output().size;
+      postSource.format = webgpu::postfx_output().format;
+    }
+  }
   auto viewport = webgpu::calculate_present_viewport(
-      image.texture.size.width, image.texture.size.height, presentSource.size.width,
-      presentSource.size.height);
+      image.texture.size.width, image.texture.size.height, postSource.size.width,
+      postSource.size.height);
   float presentAspect = 0.f;
   if (window::get_present_aspect_ratio(presentAspect)) {
     viewport = webgpu::calculate_present_viewport_for_aspect(
         image.texture.size.width, image.texture.size.height, presentAspect);
   }
-  wgpu::BindGroup presentBindGroup = presentSource.bindGroup;
+  wgpu::BindGroup presentBindGroup = postSource.bindGroup;
   wgpu::BindGroup newMetalFXOutput;
   bool fsrUpscaled = false;
   bool sgsrUpscaled = false;
   if (cachedMetalFXOutput && *cachedMetalFXOutput) {
     presentBindGroup = *cachedMetalFXOutput;
-  } else if (auto upscaled = upscale_presentation(encoder, presentSource, viewport, metalfxEnabled)) {
+  } else if (auto upscaled = upscale_presentation(encoder, postSource, viewport, metalfxEnabled)) {
     presentBindGroup = std::move(upscaled);
     newMetalFXOutput = presentBindGroup;
   } else if (webgpu::fsr::mode() == 3) {
-    sgsrUpscaled = webgpu::sgsr::encode_upscale(encoder, presentSource, viewport);
+    sgsrUpscaled = webgpu::sgsr::encode_upscale(encoder, postSource, viewport);
   } else {
-    fsrUpscaled = webgpu::fsr::encode_upscale(encoder, presentSource.bindGroup, presentSource.size, viewport);
+    fsrUpscaled = webgpu::fsr::encode_upscale(encoder, postSource.bindGroup, postSource.size, viewport);
   }
   // Screen Colours and FXAA ride on the plain copy (no upscaler): uploaded before the pass begins.
   const bool colorGrade = !sgsrUpscaled && !fsrUpscaled && webgpu::prepare_color_grade();
@@ -1695,6 +1708,7 @@ bool begin_frame_render_state_impl(ImGuiFramePolicy imguiPolicy, bool* imguiNewF
 struct SealedFrameContext {
   wgpu::CommandEncoder encoder; // slot 0's encoder; already holds the staging copies
   webgpu::PresentSource presentSource{};
+  webgpu::PostFXFrame postfx{};
   uint64_t scheduleBaseNanos = 0;
   uint64_t scheduleIntervalNanos = 0;
   uint32_t interpolatedFrameCount = 0;
@@ -1744,6 +1758,16 @@ void seal_frame_locked(gfx::SealedFrame& sealedFrame, SealedFrameContext& ctx) {
   // Detach the recorded passes. From here the producer's list is empty and the
   // encode phase reads only worker-private state.
   gfx::seal_frame(sealedFrame);
+  // Camera matrices are latched from the sealed copy: the producer may already be rebuilding GX
+  // state while the worker encodes the post pass.
+  const auto& camera = sealedFrame.camera_matrices();
+  ctx.postfx.previousViewProj = camera.previous.viewProj;
+  ctx.postfx.currentViewProj = camera.current.viewProj;
+  ctx.postfx.projection = camera.current.proj;
+  ctx.postfx.projectionRow2 = camera.current.projRow2;
+  ctx.postfx.hudRects = camera.hudRects;
+  ctx.postfx.hudRectCount = camera.hudRectCount;
+  ctx.postfx.hasCamera = camera.current.valid && camera.previous.valid;
   gfx::expire_bind_group_cache();
 }
 
@@ -1795,7 +1819,7 @@ std::vector<PresentationJob> encode_sealed_frame(gfx::SealedFrame& sealedFrame, 
       gfx::render(sealedFrame, encoder, static_cast<int32_t>(interpolatedFrame), false);
       auto image =
           acquire_presentation_image(interpolatedFrame, ctx.snapshotWidth, ctx.snapshotHeight);
-      encode_presentation_snapshot(encoder, ctx.presentSource, *image, true, ctx.metalfxEnabled);
+      encode_presentation_snapshot(encoder, ctx.presentSource, *image, true, ctx.metalfxEnabled, &ctx.postfx);
       presentationJobs.push_back({
           .image = std::move(image),
           .logicalFrame = ctx.logicalFrame,
@@ -1820,7 +1844,7 @@ std::vector<PresentationJob> encode_sealed_frame(gfx::SealedFrame& sealedFrame, 
       auto image =
           acquire_presentation_image(interpolatedFrame, ctx.snapshotWidth, ctx.snapshotHeight);
       const auto newMetalFXOutput = encode_presentation_snapshot(
-          encoder, ctx.presentSource, *image, true, ctx.metalfxEnabled,
+          encoder, ctx.presentSource, *image, true, ctx.metalfxEnabled, &ctx.postfx,
           duplicatedMetalFXOutput ? &duplicatedMetalFXOutput : nullptr);
       if (!duplicatedMetalFXOutput && newMetalFXOutput) {
         duplicatedMetalFXOutput = newMetalFXOutput;
@@ -1839,7 +1863,7 @@ std::vector<PresentationJob> encode_sealed_frame(gfx::SealedFrame& sealedFrame, 
   auto finalImage =
       acquire_presentation_image(ctx.interpolatedFrameCount, ctx.snapshotWidth, ctx.snapshotHeight);
   encode_presentation_snapshot(encoder, ctx.presentSource, *finalImage, true, ctx.metalfxEnabled,
-                               duplicatedMetalFXOutput ? &duplicatedMetalFXOutput : nullptr);
+                               &ctx.postfx, duplicatedMetalFXOutput ? &duplicatedMetalFXOutput : nullptr);
   auto pendingFrameCapture = encode_frame_capture(encoder, ctx.presentSource);
   recorder::encode(encoder, ctx.presentSource);
   presentationJobs.push_back({
